@@ -251,7 +251,11 @@ static size_t save_protections(uintptr_t start, uintptr_t end, ProtRun **runs, s
         if (!VirtualQuery((void *)at,&m,sizeof(m))) win_fail("VirtualQuery",at,0);
         uintptr_t next=(uintptr_t)m.BaseAddress+m.RegionSize;
         if (next>end) next=end;
-        if (count==*capacity) { *capacity=*capacity ? *capacity*2 : 16; *runs=realloc(*runs,*capacity*sizeof(**runs)); }
+        if (count==*capacity) {
+            ProtRun *grown=realloc(*runs,(*capacity ? *capacity*2 : 16)*sizeof(**runs));
+            if (!grown) win_fail("realloc of the protection list",at,next-at);
+            *runs=grown; *capacity=*capacity ? *capacity*2 : 16;
+        }
         (*runs)[count++]=(ProtRun){at,next,m.Protect};
         at=next;
     }
@@ -1328,6 +1332,25 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
     int result=covered(address,address+size,0);
     read_unlock();
     return result;
+}
+
+/* Can host code read [address, address+size) without faulting: a mapped guest range, or committed
+ * readable host memory (Windows; elsewhere host memory is taken as readable). After limen123's. */
+int runtime_host_is_readable(const void *address, size_t size) {
+    const uintptr_t start=(uintptr_t)address, end=start+size;
+    if (!address || !size || start<0x10000 || end<start || end>UINT64_C(0x00007fffffffffff)) return 0;
+    if (start>=USER_MIN && end<=USER_MAX) return runtime_memory_is_mapped(start,size);
+#ifdef _WIN32
+    const DWORD readable=PAGE_READONLY|PAGE_READWRITE|PAGE_WRITECOPY|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY;
+    for (uintptr_t at=start;at<end;) {
+        MEMORY_BASIC_INFORMATION m;
+        if (!VirtualQuery((LPCVOID)at,&m,sizeof(m)) || m.State!=MEM_COMMIT || (m.Protect&(PAGE_NOACCESS|PAGE_GUARD)) || !(m.Protect&readable)) return 0;
+        const uintptr_t next=(uintptr_t)m.BaseAddress+(uintptr_t)m.RegionSize;
+        if (next<=at) return 0;
+        at=next;
+    }
+#endif
+    return 1;
 }
 void runtime_memory_report(void) {
     printf("Runtime: direct memory allocations=%zu, maps=%zu, live=%" PRIu64 ", budget=%" PRIu64 "\n",

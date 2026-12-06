@@ -277,13 +277,23 @@ std::string read_text(const fs::path& p) {
 }
 
 void write_file(const fs::path& p, std::string_view data) {
-    FILE* f = open_file(p, true);
+    fs::path tmp = p;
+    tmp += ".part";
+    FILE* f = open_file(tmp, true);
     if (!f)
         throw Exit(os_error(errno, p));
     bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
     ok = std::fclose(f) == 0 && ok;
-    if (!ok)
+    if (!ok) {
+        remove_file(tmp);
         throw Exit("cannot write " + u8(p));
+    }
+    try {
+        replace_file(tmp, p);
+    } catch (...) {
+        remove_file(tmp);
+        throw;
+    }
 }
 
 void make_dirs(const fs::path& p) {
@@ -320,7 +330,8 @@ bool hard_link(const fs::path& from, const fs::path& to) {
 
 void replace_file(const fs::path& from, const fs::path& to) {
 #ifdef _WIN32
-    if (!MoveFileExW(fs::path(from).make_preferred().c_str(), fs::path(to).make_preferred().c_str(), MOVEFILE_REPLACE_EXISTING))
+    if (!MoveFileExW(fs::path(from).make_preferred().c_str(), fs::path(to).make_preferred().c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         throw Exit("cannot move " + u8(from) + " to " + u8(to));
 #else
     std::error_code ec;
@@ -406,6 +417,28 @@ std::string command_text(const std::vector<std::string>& args) {
     return "Command '" + py_repr(l) + "'";
 }
 
+namespace {
+
+// Passes each whole line of `pending` + `bytes` to `line` (without its \r\n); `last`: the rest too.
+void split_lines(std::string& pending, std::string_view bytes, const std::function<void(const std::string&)>& line, bool last = false) {
+    pending.append(bytes);
+    auto emit = [&](std::string l) {
+        while (!l.empty() && l.back() == '\r')
+            l.pop_back();
+        line(l);
+    };
+    size_t start = 0;
+    for (size_t end; (end = pending.find('\n', start)) != std::string::npos; start = end + 1)
+        emit(pending.substr(start, end - start));
+    pending.erase(0, start);
+    if (last && !pending.empty()) {
+        emit(pending);
+        pending.clear();
+    }
+}
+
+} // namespace
+
 #ifdef _WIN32
 namespace {
 
@@ -440,7 +473,7 @@ HANDLE null_device() {
     return CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
 }
 
-int spawn(const std::vector<std::string>& args, HANDLE out, HANDLE err) {
+int spawn(const std::vector<std::string>& args, HANDLE out, HANDLE err, const fs::path& cwd = {}) {
     std::wstring cmd;
     for (const std::string& a : args)
         cmd += (cmd.empty() ? L"" : L" ") + quote(widen(a));
@@ -452,7 +485,8 @@ int spawn(const std::vector<std::string>& args, HANDLE out, HANDLE err) {
     si.hStdOutput = out;
     si.hStdError = err;
     PROCESS_INFORMATION pi = {};
-    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                             cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
     if (in != INVALID_HANDLE_VALUE)
         CloseHandle(in);
     if (!ok)
@@ -510,6 +544,28 @@ Captured capture(const std::vector<std::string>& args) {
     return c;
 }
 
+int run_lines(const std::vector<std::string>& args, const fs::path& cwd, const std::function<void(const std::string&)>& line) {
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE r = nullptr, w = nullptr;
+    if (!CreatePipe(&r, &w, &sa, 0))
+        return -1;
+    SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
+    int h = spawn(args, w, w, cwd);
+    CloseHandle(w);
+    if (h == -1) {
+        CloseHandle(r);
+        return -1;
+    }
+    std::string pending;
+    char buf[4096];
+    DWORD n;
+    while (ReadFile(r, buf, sizeof(buf), &n, nullptr) && n)
+        split_lines(pending, std::string_view(buf, n), line);
+    CloseHandle(r);
+    split_lines(pending, {}, line, true);
+    return finish(h);
+}
+
 void setup_console() {
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     if ((!out || out == INVALID_HANDLE_VALUE) && AttachConsole(ATTACH_PARENT_PROCESS)) {
@@ -548,7 +604,7 @@ bool process_running(std::string_view part) {
 
 namespace {
 
-pid_t spawn(const std::vector<std::string>& args, int out, int err) {
+pid_t spawn(const std::vector<std::string>& args, int out, int err, const fs::path& cwd = {}) {
     std::vector<char*> argv;
     for (const std::string& a : args)
         argv.push_back(const_cast<char*>(a.c_str()));
@@ -560,6 +616,8 @@ pid_t spawn(const std::vector<std::string>& args, int out, int err) {
         posix_spawn_file_actions_adddup2(&fa, out, 1);
     if (err >= 0)
         posix_spawn_file_actions_adddup2(&fa, err, 2);
+    if (!cwd.empty())
+        posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
     pid_t pid = -1;
     int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), environ);
     posix_spawn_file_actions_destroy(&fa);
@@ -614,6 +672,31 @@ Captured capture(const std::vector<std::string>& args) {
     }
     c.code = pid < 0 ? -1 : finish(pid);
     return c;
+}
+
+int run_lines(const std::vector<std::string>& args, const fs::path& cwd, const std::function<void(const std::string&)>& line) {
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) != 0)
+        return -1;
+    pid_t pid = spawn(args, fds[1], fds[1], cwd);
+    close(fds[1]);
+    if (pid < 0) {
+        close(fds[0]);
+        return -1;
+    }
+    std::string pending;
+    char buf[4096];
+    for (ssize_t n; (n = read(fds[0], buf, sizeof(buf))) != 0;) {
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        split_lines(pending, std::string_view(buf, static_cast<size_t>(n)), line);
+    }
+    close(fds[0]);
+    split_lines(pending, {}, line, true);
+    return finish(pid);
 }
 
 void setup_console() {}

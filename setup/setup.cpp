@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "setup.h"
+#include "../src/prepared_stamp.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #endif
 
+#include <cstdio>
 #include <cwctype>
 #include <fstream>
 #include <iterator>
@@ -84,11 +86,28 @@ std::string read_text(const fs::path& p) {
     return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 
+// Writes `p` through `p`.tmp in the same folder, moved over it once complete: a crash or a full disk
+// keeps the old file (settings.ini is the player's only copy of their settings).
 void write_text(const fs::path& p, const std::string& text) {
-    std::ofstream f(p, std::ios::binary | std::ios::trunc);
-    f.write(text.data(), static_cast<std::streamsize>(text.size()));
-    if (!f)
+    fs::path temp = p;
+    temp += L".tmp";
+    bool ok;
+    {
+        std::ofstream f(temp, std::ios::binary | std::ios::trunc);
+        f.write(text.data(), static_cast<std::streamsize>(text.size()));
+        f.close();
+        ok = !f.fail();
+    }
+#ifdef _WIN32
+    ok = ok && MoveFileExW(temp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+#else
+    ok = ok && std::rename(temp.c_str(), p.c_str()) == 0;
+#endif
+    if (!ok) {
+        std::error_code ec;
+        fs::remove(temp, ec);
         fail(L"cannot write " + setup::text(p) + L"\nIf the game is running, close it and try again.");
+    }
 }
 
 // --- child processes ----------------------------------------------------------------------------
@@ -547,27 +566,120 @@ fs::path default_save() {
 
 bool ready(const fs::path& root) {
     std::error_code ec;
-    fs::path stamp = root / L"game" / L"release.txt", release = root / L"release.txt";
     try {
-        return read_paths(root) && fs::is_regular_file(root / kGameExe, ec) && fs::is_regular_file(stamp, ec) &&
-               fs::is_regular_file(release, ec) && read_text(stamp) == read_text(release);
+        std::optional<Paths> paths = read_paths(root);
+        return paths && fs::is_regular_file(root / kGameExe, ec) &&
+               theatrhythm_prepared(narrow(text(root)).c_str(), narrow(text(paths->game)).c_str());
     } catch (const Error&) {
         return false;
     }
 }
 
-bool skip_opening(const fs::path& root, const fs::path& save) {
+namespace {
+// A yes/no key of settings.ini as the game reads it: the save folder's file when there is one, else
+// the release folder's.
+bool setting_on(const fs::path& root, const fs::path& save, const wchar_t* key) {
     std::error_code ec;
     fs::path ini = save / L"settings.ini";
     if (!fs::is_regular_file(ini, ec))
         ini = root / L"settings.ini";
     try {
-        std::optional<std::wstring> value = read_setting(ini, L"skip_opening");
+        std::optional<std::wstring> value = read_setting(ini, key);
         std::wstring v = value ? lower(*value) : L"";
         return v == L"1" || v == L"true" || v == L"yes" || v == L"on";
     } catch (const Error&) {
         return false;
     }
+}
+} // namespace
+
+bool cloud_sync(const fs::path& root, const fs::path& save) { return setting_on(root, save, L"tffscores_cloud_sync"); }
+
+namespace {
+std::string trim_line(std::string_view s) {
+    size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
+    return a == std::string_view::npos ? std::string() : std::string(s.substr(a, b - a + 1));
+}
+
+// kTokenFile's first line with anything on it (the token) and the line after it (who logged in).
+std::pair<std::string, std::string> read_token_file(const fs::path& save) {
+    std::error_code ec;
+    fs::path file = save / kTokenFile;
+    if (!fs::is_regular_file(file, ec))
+        return {};
+    std::string text;
+    try {
+        text = read_text(file);
+    } catch (const Error&) {
+        return {};
+    }
+    if (text.rfind("\xEF\xBB\xBF", 0) == 0)
+        text.erase(0, 3);
+    const size_t a = text.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos)
+        return {};
+    const size_t e = text.find_first_of("\r\n", a);
+    std::pair<std::string, std::string> lines{trim_line(std::string_view(text).substr(a, e - a)), {}};
+    if (const size_t b = e == std::string::npos ? e : text.find_first_not_of("\r\n", e); b != std::string::npos)
+        lines.second = trim_line(std::string_view(text).substr(b, text.find_first_of("\r\n", b) - b));
+    return lines;
+}
+
+std::string clean_name(std::string_view name) {
+    std::string out;
+    for (unsigned char c : name)
+        if (c >= 0x20 && c != 0x7f)
+            out += static_cast<char>(c);
+    out = trim_line(out);
+    if (out.size() > 64) {
+        size_t cut = 64;
+        while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80)
+            --cut; // not in the middle of a UTF-8 character
+        out.resize(cut);
+    }
+    return out;
+}
+} // namespace
+
+std::string read_token(const fs::path& save) {
+    return read_token_file(save).first;
+}
+
+std::string read_login_name(const fs::path& save) {
+    return read_token_file(save).second;
+}
+
+std::string clean_token(std::string_view typed) {
+    size_t a = typed.find_first_not_of(" \t\r\n\"'"), b = typed.find_last_not_of(" \t\r\n\"'");
+    std::string token = a == std::string_view::npos ? std::string() : std::string(typed.substr(a, b - a + 1));
+    bool ok = token.size() <= 256;
+    for (unsigned char c : token)
+        ok = ok && c > 0x20 && c < 0x7f;
+    if (!ok)
+        fail(L"That doesn't look like a TFFScores token (one word of letters and digits). Use Sign in... to get it "
+             L"from tffscores.com, or leave it empty to stay offline.");
+    return token;
+}
+
+void write_token(const fs::path& save, const std::string& token, const std::string& name) {
+    fs::path file = save / kTokenFile;
+    std::error_code ec;
+    if (token.empty()) {
+        fs::remove(file, ec);
+        if (ec)
+            fail(L"cannot remove " + text(file));
+        return;
+    }
+#ifndef _WIN32
+    // The temporary file is created only readable by its owner; the rename keeps that.
+    fs::path temp = file;
+    temp += L".tmp";
+    fs::remove(temp, ec);
+    if (int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600); fd >= 0)
+        ::close(fd);
+#endif
+    const std::string who = clean_name(name);
+    write_text(file, token + "\n" + (who.empty() ? "" : who + "\n"));
 }
 
 bool has_saves(const fs::path& save) {
@@ -589,6 +701,8 @@ fs::path install(const Options& opt, const Log& log) {
         fail(L"The DLC folder does not exist:\n" + text(dlc) + L"\n\nChoose another one, or leave it empty.");
     if (!dlc.empty() && same_path(dlc, save / L"addcont"))
         dlc.clear(); // the save folder's addcont is always read
+    const std::optional<std::string> token =
+        opt.tffscores_token ? std::optional<std::string>(clean_token(*opt.tffscores_token)) : std::nullopt;
 
     std::error_code ec;
     std::vector<std::wstring> missing;
@@ -598,7 +712,7 @@ fs::path install(const Options& opt, const Log& log) {
     if (!missing.empty())
         fail(L"This folder isn't a decrypted Theatrhythm Final Bar Line dump:\n" + text(game) +
              L"\n\nMissing: " + join(missing));
-    for (const fs::path& f : {exe, prepare / L"run.py", root / L"release.txt"})
+    for (const fs::path& f : {exe, prepare / L"run.py"})
         if (!fs::is_regular_file(f, ec))
             fail(text(f) + L" is missing." + kIncomplete);
     std::vector<std::wstring> python = python_command(prepare);
@@ -634,7 +748,11 @@ fs::path install(const Options& opt, const Log& log) {
     } else {
         fs::remove(image / L"isa-rewrite.bin", ec);
     }
-    write_text(image / L"release.txt", read_text(root / L"release.txt"));
+    // The stamp the game checks at every start (src/prepared_stamp.h).
+    char stamp[THEATRHYTHM_STAMP_CHARS];
+    if (!theatrhythm_prepared_stamp(narrow(text(root)).c_str(), narrow(text(game)).c_str(), stamp, sizeof stamp))
+        fail(L"Cannot read " + text(exe) + L" or the game folder's eboot.bin." + kIncomplete);
+    write_text(image / L"release.txt", stamp);
     log(L"prepared " + text(image));
 
     fs::path settings = root / L"settings.ini";
@@ -658,15 +776,26 @@ fs::path install(const Options& opt, const Log& log) {
         }
         log(L"copied   saves from " + text(*opt.copy_saves_from));
     }
+    // The TFFScores token: what the log says is only whether there is one.
+    if (token) {
+        const bool had = !read_token(save).empty();
+        write_token(save, *token, opt.tffscores_user);
+        const std::string who = clean_name(opt.tffscores_user);
+        if (!token->empty())
+            log(L"wrote    " + text(save / kTokenFile) + L" (signed in to TFFScores" +
+                (who.empty() ? L"" : L" as " + widen(who)) + L": new personal bests upload)");
+        else if (had)
+            log(L"removed  " + text(save / kTokenFile) + L" (signed out of TFFScores: offline)");
+    }
     // The game reads the save folder's settings.ini once it has one (the in-game Display Settings
     // write it), else this folder's: set both.
-    if (opt.skip_opening) {
-        const std::wstring value = *opt.skip_opening ? L"1" : L"0";
+    if (opt.cloud_sync) {
+        const std::wstring value = *opt.cloud_sync ? L"1" : L"0";
         for (const fs::path& ini : {settings, save / L"settings.ini"}) {
             if (!fs::is_regular_file(ini, ec))
                 continue;
-            write_setting(ini, L"skip_opening", value);
-            log(L"set      skip_opening=" + value + L" in " + text(ini));
+            write_setting(ini, L"tffscores_cloud_sync", value);
+            log(L"set      tffscores_cloud_sync=" + value + L" in " + text(ini));
         }
     }
     write_paths(root / L"paths.ini", game, save, dlc);
@@ -683,6 +812,23 @@ fs::path install(const Options& opt, const Log& log) {
         }
     }
     return exe;
+}
+
+fs::path patch(const fs::path& root, const Log& log) {
+    std::optional<Paths> paths = remembered_paths(root);
+    std::error_code ec;
+    if (!paths || !fs::is_regular_file(paths->game / L"eboot.bin", ec))
+        fail(L"The game is not set up yet, or its game folder is gone. Run " + std::wstring(kSetupExe) + L".");
+    if (!paths->dlc.empty() && !fs::is_directory(paths->dlc, ec))
+        fail(L"The extra DLC folder the game was set up with is gone:\n" + text(paths->dlc) + L"\n\nRun " +
+             kSetupExe + L" to choose another one, or none.");
+    log(L"Preparing the game again from paths.ini: this release or the game folder's files changed");
+    Options opt;
+    opt.root = root;
+    opt.game = paths->game;
+    opt.save = paths->save;
+    opt.dlc = paths->dlc;
+    return install(opt, log);
 }
 
 #ifdef _WIN32
@@ -767,5 +913,170 @@ fs::path applications_folder() {
     return (data && data[0] ? fs::path(data) : home() / ".local" / "share") / "applications";
 }
 #endif
+
+
+// --- What the Windows and Linux setups show and ask alike ----------------------------------------
+
+std::wstring usage() {
+#ifdef _WIN32
+    const std::wstring exe = L"theatrhythm-setup.exe", pad = L"                             ",
+                       shortcut = L"<folder>|desktop", save = L"save\\", game = L"theatrhythm-fbl.exe";
+#else
+    const std::wstring exe = L"theatrhythm-setup", pad = L"                         ",
+                       shortcut = L"<folder>|desktop|menu", save = L"save/", game = L"theatrhythm-fbl";
+#endif
+    return L"usage: " + exe + L" --game <dump or eboot.bin> [--save <folder>] [--copy-saves]\n" + pad +
+           L"[--dlc <folder>|--no-dlc] [--cloud-sync|--no-cloud-sync]\n" + pad + L"[--shortcut " + shortcut +
+           L"]\n"
+           L"  --game        the decrypted game dump (eboot.bin, sce_module, sce_sys, Media); only ever read\n"
+           L"  --save        where your saves go (default: the one paths.ini names, else " + save + L" here)\n"
+           L"  --copy-saves  when --save changes, copy the saves from the old save folder\n"
+           L"  --dlc         one more folder of DLC to read, e.g. shadPS4's addcont (default: the one\n"
+           L"                paths.ini names); --no-dlc reads only the save folder's addcont\n"
+           L"  --cloud-sync, --no-cloud-sync\n"
+           L"                sync the save with tffscores.com before and after each game, once signed in\n"
+           L"                (settings.ini tffscores_cloud_sync; default: leave it as it is)\n"
+#ifdef _WIN32
+           L"  --shortcut    also write the game's shortcut into this folder, or onto the Desktop\n"
+#else
+           L"  --shortcut    also write the game's desktop entry into this folder, onto the Desktop or into\n"
+           L"                the application menu\n"
+#endif
+           L"  --patch       prepare the game again from paths.ini's folders (" + game + L" runs this)\n"
+#ifdef _WIN32
+           L"Sets up the folder this exe is in. With no arguments, opens the setup window.";
+#else
+           L"Sets up the folder this program is in. With no arguments, opens the setup window (without a\n"
+           L"display, asks in the terminal).";
+#endif
+}
+
+std::optional<CliArgs> parse_cli(const std::vector<std::wstring>& args, std::wstring& error) {
+    CliArgs cli;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::wstring& a = args[i];
+        std::wstring* value = a == L"--game"       ? &cli.game
+                              : a == L"--save"     ? &cli.save
+                              : a == L"--shortcut" ? &cli.shortcut
+                              : a == L"--dlc"      ? &cli.dlc
+                                                   : nullptr;
+        if (value && i + 1 < args.size()) {
+            *value = args[++i];
+        } else if (a == L"--copy-saves") {
+            cli.copy_saves = true;
+        } else if (a == L"--cloud-sync" || a == L"--no-cloud-sync") {
+            cli.cloud_sync = a == L"--cloud-sync";
+        } else if (a == L"--no-dlc") {
+            cli.no_dlc = true;
+        } else {
+            error = a == L"--help" || a == L"-h" ? usage() : usage() + L"\n\nunexpected: " + a;
+            return std::nullopt;
+        }
+    }
+    if (cli.game.empty()) {
+        error = usage() + L"\n\n--game is required";
+        return std::nullopt;
+    }
+    return cli;
+}
+
+Options cli_options(const fs::path& root, const CliArgs& cli) {
+    Options opt;
+    opt.root = root;
+    opt.game = path_of(cli.game);
+    auto old = remembered_paths(root);
+    opt.save = !cli.save.empty() ? path_of(cli.save) : old ? old->save : default_save();
+    opt.dlc = cli.no_dlc ? fs::path() : !cli.dlc.empty() ? path_of(cli.dlc) : old ? old->dlc : fs::path();
+    if (cli.copy_saves)
+        opt.copy_saves_from = saves_to_move(root, opt.save);
+    opt.cloud_sync = cli.cloud_sync;
+    return opt;
+}
+
+std::optional<fs::path> saves_to_move(const fs::path& root, const fs::path& save) {
+    auto old = remembered_paths(root);
+    if (!old || same_path(old->save, save) || !has_saves(old->save) || has_saves(save))
+        return std::nullopt;
+    return old->save;
+}
+
+std::wstring copy_saves_question(const fs::path& from, const fs::path& to) {
+    return L"Copy your saves to the new save folder?\n\nFrom: " + text(from) + L"\nTo: " + text(to);
+}
+
+Choices current_choices(const fs::path& root) {
+    std::optional<Paths> paths;
+    try {
+        paths = remembered_paths(root);
+    } catch (const Error&) {
+    }
+    Choices c;
+    if (paths) {
+        c.game = paths->game;
+        c.dlc = paths->dlc;
+    }
+    c.save = paths ? paths->save : default_save();
+    c.cloud_sync = cloud_sync(root, c.save);
+    c.token = read_token(c.save);
+    c.username = read_login_name(c.save);
+    c.first_line = ready(root) ? L"The game is installed. Click Play Game, or pick new folders and click Install."
+                   : paths     ? L"This version isn't installed yet. Click Install to get started."
+                               : L"Pick the folders, then click Install.";
+    return c;
+}
+
+Options window_options(const fs::path& root, const std::wstring& game, const std::wstring& save, const std::wstring& dlc,
+                       bool sync, const std::string& token, const std::string& username) {
+    if (game.empty())
+        throw Error{L"Choose the game folder (your game dump)."};
+    if (save.empty())
+        throw Error{L"Choose where to keep your saves."};
+    Options opt;
+    opt.root = root;
+    opt.game = path_of(game);
+    opt.save = path_of(save);
+    opt.dlc = dlc.empty() ? fs::path() : path_of(dlc);
+    opt.cloud_sync = !token.empty() && sync;
+    opt.tffscores_token = clean_token(token);
+    opt.tffscores_user = username;
+    return opt;
+}
+
+LoginView login_view(bool waiting, const std::string& token, const std::string& saved, const std::string& username) {
+    LoginView v;
+    const bool signed_in = !token.empty();
+    v.status = waiting      ? L"Waiting for tffscores.com in your browser..."
+               : !signed_in ? L""
+               : username.empty() ? L"Connected"
+                                  : L"Connected as \x01" + widen(username) + L"\x01";
+    v.hint = waiting ? L"Sign in and authorize the game. If you're redirected to the home page, click \x01Sign in again\x01."
+             : !signed_in || token == saved
+                 ? L"Signing in opens tffscores.com in your browser."
+                 : L"Signing in opens tffscores.com in your browser. Click \x01Install\x01 to save your account.";
+    v.sign_in = waiting ? L"Sign in again" : L"Sign in...";
+    v.sign_out = waiting ? L"Cancel" : L"Sign out";
+    v.sign_in_shown = waiting || !signed_in;
+    v.sign_out_enabled = waiting || signed_in;
+    v.sync_enabled = !waiting && signed_in;
+    return v;
+}
+
+std::wstring plain(std::wstring rich) {
+    std::erase(rich, L'\x01');
+    return rich;
+}
+
+const wchar_t kLoginStarted[] =
+    L"Opening tffscores.com... Sign in and authorize the game. If you're redirected to the home page, click Sign in again.";
+const wchar_t kSignedOut[] = L"Signed out of TFFScores.";
+
+std::wstring login_result(const std::optional<Login>& login, const std::wstring& error) {
+    if (login)
+        return L"Connected to TFFScores" + (login->username.empty() ? L"" : L" as " + widen(login->username)) + L".";
+    if (error.empty())
+        return L"No TFFScores sign-in (cancelled, or no answer from the browser within " +
+               std::to_wstring(kLoginSeconds / 60) + L" minutes).";
+    return L"TFFScores sign-in failed.";
+}
 
 } // namespace setup

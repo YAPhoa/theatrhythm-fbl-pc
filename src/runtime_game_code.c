@@ -20,6 +20,7 @@ static const struct { const char *sha256, *version; } known_builds[]={
     {"f603d21de5e890f675550bfbf318f3337174f99d1437ff5675a7a861f73734b5","01.04"},
 };
 static char game_version[96]="unknown";
+static const char *game_build; /* known_builds[].version of this dump's module, or NULL */
 
 /* The SHA-256 link_modules.py recorded for Il2CppUserAssemblies.prx in link.json beside the image. */
 static int module_sha256(const char *image_path, char *out) {
@@ -53,6 +54,7 @@ void runtime_game_identify(const char *title_id, const char *app_version, const 
     if (module_sha256(image_path,sha))
         for (size_t i=0;i<sizeof(known_builds)/sizeof(*known_builds);++i)
             if (!strcmp(sha,known_builds[i].sha256)) build=known_builds[i].version;
+    game_build=build;
     snprintf(game_version,sizeof(game_version),"%s %s",title_id[0] ? title_id : "?",app_version[0] ? app_version : "?");
     printf("Game: %s version %s, Il2CppUserAssemblies.prx %lld bytes, sha256 %s (%s%s)\n",title_id[0] ? title_id : "?",
            app_version[0] ? app_version : "unknown",size,sha[0] ? sha : "unknown",
@@ -61,6 +63,7 @@ void runtime_game_identify(const char *title_id, const char *app_version, const 
         printf("Game: param.sfo says %s but the game code is %s's: the dump mixes files of two versions\n",app_version,build);
 }
 const char *runtime_game_version(void) { return game_version; }
+const char *runtime_game_build(void) { return game_build; }
 
 /* The module as the probe mapped and relocated it, and its code segment (offset 0). */
 static unsigned char *module;
@@ -70,7 +73,7 @@ static const char *app0_dir;
 static unsigned char *meta;
 static size_t meta_size;
 static int meta_tried;
-enum { SEC_STRINGS=2, SEC_METHODS=5, SEC_NESTED=15, SEC_TYPES=19, SEC_IMAGES=20 };
+enum { SEC_STRINGS=2, SEC_METHODS=5, SEC_PARAMETERS=10, SEC_NESTED=15, SEC_TYPES=19, SEC_IMAGES=20 };
 static uint32_t section_at[32], section_size[32];
 /* Il2CppCodeGenModule.methodPointers and its count per image, found once each. */
 static struct { int image; const uint64_t *pointers; uint32_t count; } cgms[16];
@@ -109,8 +112,9 @@ static const char *mstring(uint32_t index) {
     return index<section_size[SEC_STRINGS] ? (const char *)meta+section_at[SEC_STRINGS]+index : "";
 }
 /* Records: Il2CppTypeDefinition 88 bytes (name, namespace; methodStart at 36, nestedTypesStart at 48,
- * method_count at 64, nested_type_count at 72), Il2CppMethodDefinition 32 (name; token at 20),
- * Il2CppImageDefinition 40 (name; typeStart at 8, typeCount at 12). */
+ * method_count at 64, nested_type_count at 72), Il2CppMethodDefinition 32 (name; parameterStart at
+ * 12, token at 20, parameterCount at 30), Il2CppParameterDefinition 12 (name), Il2CppImageDefinition
+ * 40 (name; typeStart at 8, typeCount at 12). */
 static const unsigned char *type_def(uint32_t i) { return meta+section_at[SEC_TYPES]+88*(size_t)i; }
 static uint32_t type_count(void) { return section_size[SEC_TYPES]/88; }
 static uint16_t u16(const unsigned char *p) { uint16_t v; memcpy(&v,p,2); return v; }
@@ -179,9 +183,27 @@ static int code_gen_module(int image, const uint64_t **pointers, uint32_t *count
     return *pointers!=NULL;
 }
 
-/* The module offset of a method's code ("Namespace.Type::Method", or "...::Method(N)" for the
- * overload with N parameters), or 0 with `why` set. Overloads without code of their own (generic
- * methods) do not count. */
+/* Whether method definition `m` takes the parameters "(N)" (N of them) or "(a,b,...)" (named so):
+ * any when `list` is NULL. */
+static int parameters_match(const unsigned char *m, const char *list) {
+    if (!list) return 1;
+    const unsigned count=u16(m+30);
+    if (list[1]>='0' && list[1]<='9') return (unsigned)atoi(list+1)==count;
+    const char *s=list+1;
+    for (uint32_t i=0;i<count;++i) {
+        const uint32_t at=u32(m+12)+i;
+        if (12*(uint64_t)(at+1)>section_size[SEC_PARAMETERS]) return 0;
+        const char *name=mstring(u32(meta+section_at[SEC_PARAMETERS]+12*(size_t)at));
+        const size_t n=strlen(name);
+        if (strncmp(s,name,n) || (s[n]!=',' && s[n]!=')')) return 0;
+        s+=n+1;
+    }
+    return count ? s[-1]==')' : *s==')';
+}
+
+/* The module offset of a method's code ("Namespace.Type::Method", "...::Method(N)" for the
+ * overload with N parameters, or "...::Method(a,b)" for the one whose parameters are named so),
+ * or 0 with `why` set. Overloads without code of their own (generic methods) do not count. */
 static uint64_t find_method(const char *name, const char **why) {
     const char *colons=strstr(name,"::");
     if (!colons) { *why="not a method name"; return 0; }
@@ -189,7 +211,6 @@ static uint64_t find_method(const char *name, const char **why) {
     if (type<0) { *why="its class is not in global-metadata.dat"; return 0; }
     const char *method_name=colons+2, *paren=strchr(method_name,'(');
     const size_t name_length=paren ? (size_t)(paren-method_name) : strlen(method_name);
-    const int parameters=paren ? atoi(paren+1) : -1;
     int image=-1;
     for (uint32_t i=0;i<section_size[SEC_IMAGES]/40;++i) {
         const unsigned char *im=meta+section_at[SEC_IMAGES]+40*(size_t)i;
@@ -205,7 +226,7 @@ static uint64_t find_method(const char *name, const char **why) {
     for (uint32_t i=start;i<start+count && 32*(uint64_t)(i+1)<=section_size[SEC_METHODS];++i) {
         const unsigned char *m=meta+section_at[SEC_METHODS]+32*(size_t)i; /* parameterCount at 30 */
         const char *n=mstring(u32(m));
-        if (strlen(n)!=name_length || memcmp(n,method_name,name_length) || (parameters>=0 && u16(m+30)!=parameters)) continue;
+        if (strlen(n)!=name_length || memcmp(n,method_name,name_length) || !parameters_match(m,paren)) continue;
         ++named;
         const uint32_t rid=u32(m+20)&0xffffff;
         uint64_t code=0;

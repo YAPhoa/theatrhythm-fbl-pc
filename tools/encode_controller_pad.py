@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Encode the Xbox pad drawing as a patch for the game's Controller atlas.
 
-    python tools/encode_controller_pad.py ATLAS.png
+    python tools/encode_controller_pad.py ATLAS.png [--name xbox]
 
 ATLAS.png is the 512x512 Controller atlas (top row first) with the Xbox pad drawn in the two base
-sprites' areas (Controller_DualShock_Base_01 and _02). Only those areas are kept: this writes
-assets/controller_pad/xbox.bc7, their BC7 blocks (scripts/controller_pad.py REGIONS, rows counted
-from the bottom as Unity stores them, each region row by row), and assets/controller_pad/xbox.png,
-the same areas alone for review. scripts/controller_pad.py puts the blocks into the game's own
+sprites' areas (Controller_DualShock_Base_01 and _02) and the bumper and trigger highlights in
+Controller_DualShock_L1_01's and _L2_01's. Only those areas are kept: this writes
+assets/controller_pad/<name>.bc7, their BC7 blocks (scripts/controller_pad.py REGIONS, rows counted
+from the bottom as Unity stores them, each region row by row), and assets/controller_pad/<name>.png,
+the same areas alone for review (tools/make_switch_xbox_assets.py makes the Switch one from it). scripts/controller_pad.py puts the blocks into the game's own
 atlas at prepare time. Needs Pillow and etcpak (pip install pillow etcpak); the .bc7 file is
 checked in, so the game image does not.
 """
@@ -26,14 +27,11 @@ SIZE = BLOCKS * 4
 OUT = Path(__file__).resolve().parent.parent / 'assets' / 'controller_pad'
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('atlas', type=Path)
-    a = p.parse_args()
-    atlas = Image.open(a.atlas).convert('RGBA')
+def encode(atlas, name='xbox'):
+    """Write assets/controller_pad/<name>.bc7 and <name>.png from a 512x512 RGBA atlas image."""
     if atlas.size != (SIZE, SIZE):
         raise SystemExit(f'expected a {SIZE}x{SIZE} atlas, got {atlas.size[0]}x{atlas.size[1]}')
-    rgba = atlas.transpose(Image.FLIP_TOP_BOTTOM)  # Unity stores rows bottom-up
+    rgba = atlas.convert('RGBA').transpose(Image.FLIP_TOP_BOTTOM)  # Unity stores rows bottom-up
     params = etcpak.BC7CompressBlockParams()
     params.init_linear_weights()
     params.m_uber_level = 4
@@ -50,9 +48,17 @@ def main():
         kept.paste(rgba.crop(box), box[:2])
     assert len(patch) == PATCH_BYTES, len(patch)
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / 'xbox.bc7').write_bytes(bytes(patch))
-    kept.transpose(Image.FLIP_TOP_BOTTOM).save(OUT / 'xbox.png')
-    print(f'{OUT / "xbox.bc7"}: {len(patch)} bytes')
+    (OUT / f'{name}.bc7').write_bytes(bytes(patch))
+    kept.transpose(Image.FLIP_TOP_BOTTOM).save(OUT / f'{name}.png')
+    print(f'{OUT / f"{name}.bc7"}: {len(patch)} bytes')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('atlas', type=Path)
+    p.add_argument('--name', default='xbox', help='the set the drawing is for (default: xbox)')
+    a = p.parse_args()
+    encode(Image.open(a.atlas), a.name)
     return 0
 
 

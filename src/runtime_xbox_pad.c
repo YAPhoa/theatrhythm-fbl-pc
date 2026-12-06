@@ -1,7 +1,8 @@
 /* The Xbox pad on the Live Info panel. runtime_button_icons.c swaps the pad atlas for the Xbox drawing
- * (scripts/controller_pad.py); this fits the pad prefab to it. The prefab (InputController: MSGamePad,
- * MSInputController) draws its base with the DualShock 4's own sprite, whose tight mesh follows the
- * DS4's outline and would cut the Xbox drawing, and puts the red highlights over the DS4's buttons.
+ * or the Switch one, the same pad with its letters swapped (scripts/controller_pad.py); this fits the
+ * pad prefab to either. The prefab (InputController: MSGamePad, MSInputController) draws its base
+ * with the DualShock 4's own sprite, whose tight mesh follows the DS4's outline and would cut the Xbox
+ * drawing, and puts the red highlights over the DS4's buttons.
  *
  * MSGamePad::UpdateButton and MSGamePad::GetState, which the panel and the tutorial call every frame,
  * enter through a stub that first calls update() with the pad. While the atlas shows the Xbox drawing and the base renderer shows one of
@@ -85,8 +86,9 @@ static unsigned char *child_named(void *t, const char *name) {
 }
 
 /* Where a transform goes, ButtonRoot-local for a group and group-local for a highlight: x, y and the
- * scale's x, y for the DS4 (as in the prefab) and the Xbox pad (icon-commission/make_controller.py,
- * xbox_highlights.json, with each group moved to the middle of its highlights). z stays. */
+ * scale's x, y for the DS4 (as in the prefab) and the Xbox pad (measured from the Xbox drawing, each
+ * group moved to the middle of its highlights). L1/R1 and L2/R2 lay
+ * the Xbox atlas's own L1 and L2 sprites, drawn as the bumper and trigger, over them. z stays. */
 typedef struct { const char *name; float ds4[4], xbox[4]; } Place;
 typedef struct { const char *name; float ds4[2], xbox[2]; Place parts[4]; } Group;
 static const Group groups[]={
@@ -100,12 +102,12 @@ static const Group groups[]={
         {"Down",{0,-0.3f,1,1},{-0.0060f,-0.2936f,0.9901f,1.1267f}},
         {"Left",{-0.35f,0,1,1},{-0.3125f,-0.0167f,0.9901f,1.1267f}},
         {"Right",{0.35f,0,1,1},{0.3125f,0.0161f,0.9901f,1.1267f}}}},
-    {"LeftButton",{-1.49f,1.06f},{-1.2292f,1.1522f},{
-        {"L1",{0,-0.14f,1,1},{0.0804f,-0.0956f,1.3326f,0.8817f}},
-        {"L2",{0.023f,0.12f,1,1},{-0.0803f,0.0956f,0.7701f,0.8767f}}}},
-    {"RightButton",{1.49f,1.06f},{1.2292f,1.1522f},{
-        {"R1",{0,-0.14f,-1,1},{-0.0804f,-0.0956f,-1.3326f,0.8817f}},
-        {"R2",{-0.023f,0.12f,-1,1},{0.0803f,0.0956f,-0.7701f,0.8767f}}}},
+    {"LeftButton",{-1.49f,1.06f},{-1.2624f,1.1162f},{
+        {"L1",{0,-0.14f,1,1},{0.0884f,-0.0839f,1.5250f,1.0596f}},
+        {"L2",{0.023f,0.12f,1,1},{-0.0885f,0.0839f,0.9163f,1.1559f}}}},
+    {"RightButton",{1.49f,1.06f},{1.2624f,1.1162f},{
+        {"R1",{0,-0.14f,-1,1},{-0.0884f,-0.0839f,-1.5250f,1.0596f}},
+        {"R2",{-0.023f,0.12f,-1,1},{0.0885f,0.0839f,-0.9163f,1.1559f}}}},
     {"LeftStick",{-0.77f,-0.7f},{-1.2091f,0.1195f},{{"Button",{0,0,1,1},{0,0,0.9729f,1.0176f}}}},
     {"RightStick",{0.77f,-0.7f},{0.6050f,-0.5495f},{{"Button",{0,0,1,1},{0,0,0.9729f,1.0176f}}}},
 };
@@ -170,7 +172,8 @@ static ABI void update(unsigned char *pad) {
     uint64_t layer=length(sprites);
     for (uint64_t i=0;i<length(sprites);++i) if (same(shown,element(sprites,i))) layer=i;
     const int ds4_shown=layer<length(sprites);
-    if (runtime_button_icons_pad()==BUTTON_ICONS_XBOX) {
+    const int drawing=runtime_button_icons_pad();
+    if (drawing==BUTTON_ICONS_XBOX || drawing==BUTTON_ICONS_SWITCH) { /* the same pad, other letters */
         if (!ds4_shown) return;
         void *base=xbox_base(element(sprites,layer));
         if (!base) return;
@@ -192,8 +195,6 @@ static ABI void update(unsigned char *pad) {
     place(root,0);
 }
 
-static unsigned char *emit(unsigned char *p, const void *bytes, size_t size) { memcpy(p,bytes,size); return p+size; }
-
 int runtime_xbox_pad_install(unsigned char *image, uint64_t module_base, unsigned char *stubs, size_t size) {
     module=image+module_base;
     if (runtime_game_code_find(sites,SITES,at,"Xbox pad") || size<128) {
@@ -204,20 +205,8 @@ int runtime_xbox_pad_install(unsigned char *image, uint64_t module_base, unsigne
     unsigned char *p=stubs;
     for (size_t i=0;i<sizeof(hooked)/sizeof(*hooked);++i) {
         unsigned char *site=module+at[hooked[i]].offset, *stub=p;
-        const unsigned moved=at[hooked[i]].moved;
-        const uint64_t fn=(uint64_t)(uintptr_t)update, back=(uint64_t)(uintptr_t)(site+moved);
-        p=emit(p,(const unsigned char[]){0x57,0x56,0x52,0x51,0x41,0x50,0x41,0x51},8); /* push rdi rsi rdx rcx r8 r9 */
-        p=emit(p,(const unsigned char[]){0x48,0x83,0xec,0x08},4);                     /* sub rsp,8 (16-aligned) */
-        p=emit(p,(const unsigned char[]){0x48,0xb8},2); p=emit(p,&fn,8);              /* mov rax,update */
-        p=emit(p,(const unsigned char[]){0xff,0xd0},2);                               /* call rax (rdi: the pad) */
-        p=emit(p,(const unsigned char[]){0x48,0x83,0xc4,0x08},4);                     /* add rsp,8 */
-        p=emit(p,(const unsigned char[]){0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f},8); /* pop r9 r8 rcx rdx rsi rdi */
-        p=emit(p,site,moved);                                                         /* the moved instructions */
-        p=emit(p,(const unsigned char[]){0xff,0x25,0,0,0,0},6); p=emit(p,&back,8);    /* jmp [rip]: into the method */
-        if ((size_t)(p-stubs)>size) return -1;
-        const int32_t jump=(int32_t)(stub-(site+5));
-        site[0]=0xe9; memcpy(site+1,&jump,4);
-        memset(site+5,0x90,moved-5); /* never run: the stub jumps past them */
+        p=code_call_stub(p,update,site,at[hooked[i]].moved);
+        code_redirect(site,stub,at[hooked[i]].moved);
     }
     printf("Xbox pad: the Live Info pad follows the button icons\n");
     return 0;

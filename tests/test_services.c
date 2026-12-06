@@ -24,13 +24,13 @@ int theatrhythm_gpu_menu_confirm_swap(void) { return stub_menu_confirm_swap; }
 void theatrhythm_gpu_common_dialog_initialized(void) {}
 static char mock_user_dir[512]="user";
 const char *runtime_file_user_dir(void) { return mock_user_dir; }
-static char last_toast_title[128], last_toast_detail[256];
-void theatrhythm_gpu_toast_trophy(int id, const char *title, const char *detail, const unsigned char *png, uint64_t png_size) {
+static char last_toast_title[128];
+static char last_toast_language[16];
+void theatrhythm_gpu_toast_trophy(int id, const char *title, const char *language, const unsigned char *png, uint64_t png_size) {
     (void)id; (void)png; (void)png_size;
+    snprintf(last_toast_language, sizeof(last_toast_language), "%s", language ? language : "");
     if (title) snprintf(last_toast_title, sizeof(last_toast_title), "%s", title);
     else last_toast_title[0] = 0;
-    if (detail) snprintf(last_toast_detail, sizeof(last_toast_detail), "%s", detail);
-    else last_toast_detail[0] = 0;
 }
 static int preview_file_enabled, preview_file_reads, preview_file_closes;
 static int64_t preview_file_result=8;
@@ -578,10 +578,41 @@ int main(void) {
     last_toast_title[0]=0;
     assert(trophy_unlock(1,1,1,NULL)==0);
     assert(!strcmp(last_toast_title,"First Encore"));
-    assert(!strcmp(last_toast_detail,"Clear a quest"));
     assert((trophy_flags[0]&(1u<<1))!=0);
     /* Again: the code the game's unlock callback accepts as done (SCE_NP_TROPHY_ERROR_TROPHY_ALREADY_UNLOCKED). */
     assert(trophy_unlock(1,1,1,NULL)==(int32_t)0x8055160C);
+    /* A trophy with no name and no icon (no TRP here) gets no card, never "Trophy ID 5" (#29), but is still kept. */
+    last_toast_title[0]=0;
+    assert(trophy_unlock(1,1,5,NULL)==0 && !last_toast_title[0] && (trophy_flags[0]&(1u<<5))!=0);
+    /* The feat's name the game gave for a trophy goes on its card; a trophy_names.txt line wins. */
+    runtime_trophy_feat_name(6,"\xC2\xA1Has activado una habilidad 500 veces!","es");
+    assert(trophy_unlock(1,1,6,NULL)==0 && !strcmp(last_toast_title,"\xC2\xA1Has activado una habilidad 500 veces!"));
+    assert(!strcmp(last_toast_language,"es"));
+    runtime_trophy_feat_name(1,"A feat","es");
+    trophy_notify(1);
+    assert(!strcmp(last_toast_title,"First Encore"));
+    /* The platinum is announced even without a name. */
+    char platinum_name[sizeof(trophy_names[0])];
+    memcpy(platinum_name,trophy_names[0],sizeof(platinum_name)); trophy_names[0][0]=0;
+    trophy_notify(0);
+    assert(!strcmp(last_toast_title,"Platinum"));
+    memcpy(trophy_names[0],platinum_name,sizeof(platinum_name));
+
+    /* trophies.dat is replaced whole: a second unlock leaves no temp file behind, and a write that
+     * cannot finish (its temp file blocked by a folder) keeps the last complete file. */
+    char test_tmp[520]; snprintf(test_tmp,sizeof(test_tmp),"%s.tmp",test_dat);
+    assert(trophy_unlock(1,1,2,NULL)==0);
+    struct stat saved;
+    assert(stat(test_tmp,&saved)!=0 && stat(test_dat,&saved)==0 && saved.st_size==(off_t)sizeof(trophy_flags));
+    assert(test_mkdir(test_tmp)==0);
+    assert(trophy_unlock(1,1,3,NULL)==0);
+    test_rmdir(test_tmp); /* gone already where remove() takes empty folders too (Linux) */
+    {
+        uint32_t on_disk[4]={0};
+        FILE *fd=fopen(test_dat,"rb"); assert(fd);
+        assert(fread(on_disk,sizeof(on_disk),1,fd)==1); fclose(fd);
+        assert((on_disk[0]&(1u<<2)) && !(on_disk[0]&(1u<<3)));
+    }
 
     /* Verified: persistence across application restart */
     trophy_ready=0;

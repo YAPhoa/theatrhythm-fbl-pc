@@ -7,7 +7,9 @@
  *
  * Default keyboard layout, by key position (key_map changes it, see apply_button_map). The game
  * reads taps from any button and slides from either stick, so each hand gets a stick and taps:
- *   WASD left stick, IJKL right stick, arrow keys d-pad (menus),
+ *   WASD left stick, IJKL right stick (the numpad too: 8 4 6 2, and 7 9 1 3 for its diagonals
+ *   unless numpad_diagonals=0),
+ *   arrow keys d-pad (menus),
  *   Space/Enter Cross, Escape/Backspace/; Circle, F Square, H Triangle,
  *   Q L1, O R1, E L2, U R2 (Page Up/Page Down are L1/R1 too), X L3, M R3,
  *   Tab/P Options, T touchpad click. */
@@ -77,6 +79,8 @@ static size_t reads, vibrations;
  * millisecond and a read copies the latest sample, so the game's threads make no gamepad calls. */
 static pthread_mutex_t host_lock=PTHREAD_MUTEX_INITIALIZER;
 static PadData host_sample;           /* under host_lock */
+static bool host_escape;              /* under host_lock: its Circle is the Escape key's alone */
+static bool host_view;                /* under host_lock: the gamepad's own touchpad click (View) */
 static char gamepad_name[64]="none";  /* under host_lock */
 static struct { uint8_t large, small; uint32_t serial; } rumble; /* under host_lock */
 static int reconnect_wanted;          /* atomic: the pad file's reconnect token */
@@ -179,7 +183,9 @@ static const struct { const char *name; int button; } mouse_names[]={
 };
 typedef struct { int source; uint32_t ps; } ButtonSource;
 typedef struct { ButtonSource entries[64]; size_t count; } ButtonMap;
-static ButtonMap pad_map={{
+/* A ButtonMap of these entries, counted. */
+#define BUTTON_MAP(...) {{__VA_ARGS__},sizeof((ButtonSource[]){__VA_ARGS__})/sizeof(ButtonSource)}
+static ButtonMap pad_map=BUTTON_MAP(
     {SDL_GAMEPAD_BUTTON_SOUTH,BTN_CROSS}, {SDL_GAMEPAD_BUTTON_EAST,BTN_CIRCLE},
     {SDL_GAMEPAD_BUTTON_WEST,BTN_SQUARE}, {SDL_GAMEPAD_BUTTON_NORTH,BTN_TRIANGLE},
     {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,BTN_L1}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,BTN_R1},
@@ -188,8 +194,8 @@ static ButtonMap pad_map={{
     {SDL_GAMEPAD_BUTTON_TOUCHPAD,BTN_TOUCHPAD},
     {SDL_GAMEPAD_BUTTON_DPAD_UP,BTN_UP}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN,BTN_DOWN},
     {SDL_GAMEPAD_BUTTON_DPAD_LEFT,BTN_LEFT}, {SDL_GAMEPAD_BUTTON_DPAD_RIGHT,BTN_RIGHT},
-},15};
-static ButtonMap key_map={{
+);
+static ButtonMap key_map=BUTTON_MAP(
     {SDL_SCANCODE_W,LSTICK_UP}, {SDL_SCANCODE_S,LSTICK_DOWN}, {SDL_SCANCODE_A,LSTICK_LEFT}, {SDL_SCANCODE_D,LSTICK_RIGHT},
     {SDL_SCANCODE_I,RSTICK_UP}, {SDL_SCANCODE_K,RSTICK_DOWN}, {SDL_SCANCODE_J,RSTICK_LEFT}, {SDL_SCANCODE_L,RSTICK_RIGHT},
     {SDL_SCANCODE_UP,BTN_UP}, {SDL_SCANCODE_DOWN,BTN_DOWN}, {SDL_SCANCODE_LEFT,BTN_LEFT}, {SDL_SCANCODE_RIGHT,BTN_RIGHT},
@@ -199,7 +205,12 @@ static ButtonMap key_map={{
     {SDL_SCANCODE_Q,BTN_L1}, {SDL_SCANCODE_PAGEUP,BTN_L1}, {SDL_SCANCODE_O,BTN_R1}, {SDL_SCANCODE_PAGEDOWN,BTN_R1},
     {SDL_SCANCODE_E,BTN_L2}, {SDL_SCANCODE_U,BTN_R2}, {SDL_SCANCODE_X,BTN_L3}, {SDL_SCANCODE_M,BTN_R3},
     {SDL_SCANCODE_TAB,BTN_OPTIONS}, {SDL_SCANCODE_P,BTN_OPTIONS}, {SDL_SCANCODE_T,CLICK},
-},31};
+    /* The numpad is the right stick too, its corners the diagonals: one entry per direction, so a
+     * key_map of rstick_up takes 8's up and 7's and 9's up half alike. */
+    {SDL_SCANCODE_KP_8,RSTICK_UP}, {SDL_SCANCODE_KP_2,RSTICK_DOWN}, {SDL_SCANCODE_KP_4,RSTICK_LEFT}, {SDL_SCANCODE_KP_6,RSTICK_RIGHT},
+    {SDL_SCANCODE_KP_7,RSTICK_UP}, {SDL_SCANCODE_KP_7,RSTICK_LEFT}, {SDL_SCANCODE_KP_9,RSTICK_UP}, {SDL_SCANCODE_KP_9,RSTICK_RIGHT},
+    {SDL_SCANCODE_KP_1,RSTICK_DOWN}, {SDL_SCANCODE_KP_1,RSTICK_LEFT}, {SDL_SCANCODE_KP_3,RSTICK_DOWN}, {SDL_SCANCODE_KP_3,RSTICK_RIGHT},
+);
 
 static char *trim(char *text) {
     while (*text==' ' || *text=='\t') ++text;
@@ -266,10 +277,25 @@ static int apply_button_map(ButtonMap *map, const char *spec, bool keyboard) {
     return used;
 }
 
+/* numpad_diagonals=0: the numpad's corners leave the defaults (key_map can still name them). */
+static void drop_numpad_corners(ButtonMap *map) {
+    size_t kept=0;
+    for (size_t i=0;i<map->count;++i) {
+        const int s=map->entries[i].source;
+        if (s!=SDL_SCANCODE_KP_7 && s!=SDL_SCANCODE_KP_9 && s!=SDL_SCANCODE_KP_1 && s!=SDL_SCANCODE_KP_3)
+            map->entries[kept++]=map->entries[i];
+    }
+    map->count=kept;
+}
+
 static void load_button_maps(void) {
     static bool loaded;
     if (loaded) return;
     loaded=true;
+    if (!theatrhythm_numpad_diagonals()) {
+        drop_numpad_corners(&key_map);
+        puts("Runtime: numpad 7 9 1 3 are not diagonals (numpad_diagonals=0)");
+    }
     const int pad=apply_button_map(&pad_map,theatrhythm_pad_map(0),false);
     const int keys=apply_button_map(&key_map,theatrhythm_pad_map(1),true);
     if (pad || keys) printf("Runtime: pad map: %d gamepad and %d keyboard entries applied\n",pad,keys);
@@ -280,15 +306,23 @@ static void key_axis(uint8_t *axis, bool negative, bool positive) {
 }
 
 /* keys: SDL keyboard state (NULL without a window); mouse: SDL_MouseButtonFlags. Returns the mapped
- * sources held (0: the keyboard and mouse are idle). */
-static uint32_t sample_keyboard(PadData *d, const bool *keys, uint32_t mouse) {
-    uint32_t pressed=0;
+ * sources held (0: the keyboard and mouse are idle); `escape`: Circle comes from the Escape key and
+ * from no other key or mouse button. */
+static uint32_t sample_keyboard(PadData *d, const bool *keys, uint32_t mouse, bool *escape) {
+    uint32_t pressed=0, circle_other=0;
+    bool circle_escape=false;
     for (size_t i=0;i<key_map.count;++i) {
         const int source=key_map.entries[i].source;
         const bool down=source>=MOUSE_SOURCE ? (mouse & SDL_BUTTON_MASK(source-MOUSE_SOURCE))!=0 :
                         keys && source>0 && keys[source];
-        if (down) pressed|=key_map.entries[i].ps;
+        if (!down) continue;
+        pressed|=key_map.entries[i].ps;
+        if (key_map.entries[i].ps & BTN_CIRCLE) {
+            if (source==SDL_SCANCODE_ESCAPE) circle_escape=true;
+            else circle_other=1;
+        }
     }
+    *escape=circle_escape && !circle_other;
     d->buttons|=pressed & ~STICK_DIRECTIONS;
     if (d->buttons & BTN_L2) d->l2=255;
     if (d->buttons & BTN_R2) d->r2=255;
@@ -299,11 +333,21 @@ static uint32_t sample_keyboard(PadData *d, const bool *keys, uint32_t mouse) {
     return pressed;
 }
 
-/* Prompt icons for a pad: PlayStation ones when its bottom face button is Cross, else Xbox. */
-static int pad_icons(SDL_Gamepad *g) {
-    return SDL_GetGamepadButtonLabel(g,SDL_GAMEPAD_BUTTON_SOUTH)==SDL_GAMEPAD_BUTTON_LABEL_CROSS ?
-           BUTTON_ICONS_PS4 : BUTTON_ICONS_XBOX;
+/* Prompt icons for a pad whose bottom face button has label `south`: PlayStation ones for Cross,
+ * Switch ones for B (a Nintendo pad), else Xbox. */
+static int south_icons(SDL_GamepadButtonLabel south) {
+    return south==SDL_GAMEPAD_BUTTON_LABEL_CROSS ? BUTTON_ICONS_PS4 :
+           south==SDL_GAMEPAD_BUTTON_LABEL_B ? BUTTON_ICONS_SWITCH : BUTTON_ICONS_XBOX;
 }
+static int pad_icons(SDL_Gamepad *g) { return south_icons(SDL_GetGamepadButtonLabel(g,SDL_GAMEPAD_BUTTON_SOUTH)); }
+/* The player used a device whose prompt icons are `set` (runtime_button_icons.c); the confirm
+ * layout follows it too (runtime_confirm_layout.c: a Nintendo pad confirms with A). */
+static int device_last=-1;
+static void used(int set) {
+    __atomic_store_n(&device_last,set,__ATOMIC_RELEASE);
+    runtime_button_icons_input(set);
+}
+int runtime_pad_device_last(void) { return __atomic_load_n(&device_last,__ATOMIC_ACQUIRE); }
 /* A stick past half way: a resting stick's drift never gets there. */
 static bool stick_pushed(const PadData *d) {
     const uint8_t axes[4]={d->left_x,d->left_y,d->right_x,d->right_y};
@@ -311,8 +355,18 @@ static bool stick_pushed(const PadData *d) {
     return false;
 }
 
-/* Host thread: the gamepad, keyboard and mouse as one PadData (no timestamp). */
-static void host_read(PadData *d, SDL_Gamepad *g, uint8_t connected_count) {
+/* The Escape key counts alone only while the gamepad holds neither Circle nor Options: a layer that
+ * types keys for a pad (Steam Input's desktop layout sends Escape for B and Start) is the pad's own
+ * press, so a pad's Start stays Options and never asks "Exit the game?". */
+static bool escape_alone(bool key_escape, uint32_t pad_buttons) {
+    return key_escape && !(pad_buttons & (BTN_CIRCLE|BTN_OPTIONS));
+}
+
+/* Host thread: the gamepad, keyboard and mouse as one PadData (no timestamp); `escape`: its Circle
+ * comes from the Escape key alone (no gamepad, other key or mouse button gives it, escape_alone);
+ * `view`: the gamepad itself clicks the touchpad (View, Create or Minus by default). */
+static void host_read(PadData *d, SDL_Gamepad *g, uint8_t connected_count, bool *escape, bool *view) {
+    *escape=*view=false;
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
     d->orientation[3]=1.0f;
@@ -343,11 +397,15 @@ static void host_read(PadData *d, SDL_Gamepad *g, uint8_t connected_count) {
             }
         }
         /* The prompts follow the device the player last used (runtime_button_icons.c). */
-        if (d->buttons || d->touch_count || stick_pushed(d)) runtime_button_icons_input(pad_icons(g));
+        if (d->buttons || d->touch_count || stick_pushed(d)) used(pad_icons(g));
     }
     /* The keyboard and mouse work with or without a gamepad: their buttons add to the pad's, and a
      * stick follows the keys only while one of them is held. */
-    if (k && sample_keyboard(d,k,SDL_GetMouseState(NULL,NULL))) runtime_button_icons_input(BUTTON_ICONS_KEYBOARD);
+    const uint32_t pad_buttons=d->buttons;
+    bool key_escape=false;
+    if (k && sample_keyboard(d,k,SDL_GetMouseState(NULL,NULL),&key_escape)) used(BUTTON_ICONS_KEYBOARD);
+    *escape=escape_alone(key_escape,pad_buttons);
+    *view=(pad_buttons & CLICK)!=0;
 }
 
 /* Host thread: samples every millisecond (SDL_DelayNS waits on a high resolution timer) and
@@ -364,9 +422,12 @@ static void *host_thread(void *arg) {
         if (!sdl_ready) sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
         if (sdl_ready>0) g=host_gamepad(g,start,&next_scan,&connected_count);
         PadData d;
-        host_read(&d,g,connected_count);
+        bool escape, view;
+        host_read(&d,g,connected_count,&escape,&view);
         pthread_mutex_lock(&host_lock);
         host_sample=d;
+        host_escape=escape;
+        host_view=view;
         const uint8_t large=rumble.large, small=rumble.small;
         const uint32_t serial=rumble.serial;
         pthread_mutex_unlock(&host_lock);
@@ -385,9 +446,9 @@ static void *host_thread(void *arg) {
 /* THEATRHYTHM_PAD_FILE=<file>: scripted input for automated runs. The file holds whitespace-separated
  * tokens, re-read when it changes: button names (cross circle square triangle l1 r1 l2 r2 l3 r3
  * options touchpad up down left right) are held while listed; lx= ly= rx= ry= (0..255) override
- * the sticks; device=ps4, device=xbox or device=keyboard reports that device as the one in use (the
- * prompt icons follow it); reconnect closes the gamepad once per edit and the host thread opens
- * it again, as after a real reconnect. An empty file releases everything. */
+ * the sticks; device=ps4, device=xbox, device=switch or device=keyboard reports that device as the
+ * one in use (the prompt icons follow it); reconnect closes the gamepad once per edit and the host
+ * thread opens it again, as after a real reconnect. An empty file releases everything. */
 static struct { uint32_t buttons; int stick[4], device; } injected={0,{-1,-1,-1,-1},-1};
 static int replay_armed;      /* 1 while a THEATRHYTHM_PAD_REPLAY recording plays, 2 once it ended */
 static uint64_t replay_start; /* 0: (re)start at the next sample */
@@ -411,7 +472,7 @@ static void read_inject(void) {
     FILE *f=fopen(path,"r");
     if (!f) return;
     static const char *sticks[]={"lx=","ly=","rx=","ry="};
-    static const char *devices[BUTTON_ICONS_SETS]={"device=ps4","device=xbox","device=keyboard"};
+    static const char *devices[BUTTON_ICONS_SETS]={"device=ps4","device=xbox","device=switch","device=keyboard"};
     injected.buttons=0;
     injected.device=-1;
     for (int i=0;i<4;++i) injected.stick[i]=-1;
@@ -499,18 +560,25 @@ static void replay_sample(PadData *d) {
 }
 
 /* F4's exit window (runtime_exit_prompt.c) takes only Left/Right between No (left, focused first)
- * and Yes, and Cross; Circle does nothing there. So Circle and Options (Escape is Circle; Start,
- * Tab and P are Options) answer No as a player would: Left, which stays on No, then Cross, each
- * held 80 ms with a gap. Meanwhile the pad shows only that, and the key that started it, with the
- * Left and Cross, stays hidden until released, so nothing reaches what is under the window. */
+ * and Yes, and the confirm button (Cross; Circle with menu_confirm_swap on a gamepad,
+ * runtime_confirm_layout.c); the way back does nothing there. So the way back and Options (Escape is
+ * Circle; Start, Tab and P are Options) answer No as a player would: Left, which stays on No, then
+ * confirm, each held 80 ms with a gap. Meanwhile the pad shows only that, and the key that started
+ * it, with the Left and confirm, stays hidden until released, so nothing reaches what is under the
+ * window. The layout is taken when the answer starts. */
 enum { NO_STEP_US=80000 };
-static struct { uint64_t start; int active, held; } prompt_no;
+static struct { uint64_t start; int active, held; uint32_t confirm, keys; } prompt_no;
 static void exit_prompt_no(PadData *d) {
-    const uint32_t keys=BTN_CIRCLE|BTN_OPTIONS, played=keys|BTN_LEFT|BTN_CROSS;
+    if (!prompt_no.active && !prompt_no.held) {
+        const int swapped=runtime_confirm_layout_swapped();
+        prompt_no.confirm=swapped ? BTN_CIRCLE : BTN_CROSS;
+        prompt_no.keys=(swapped ? BTN_CROSS : BTN_CIRCLE)|BTN_OPTIONS;
+    }
+    const uint32_t keys=prompt_no.keys, played=keys|BTN_LEFT|prompt_no.confirm;
     const int open=runtime_exit_prompt_open();
     if (prompt_no.active && open) {
         const uint64_t t=now_us()-prompt_no.start;
-        d->buttons=t<NO_STEP_US ? BTN_LEFT : t>=2*NO_STEP_US && t<3*NO_STEP_US ? BTN_CROSS : 0;
+        d->buttons=t<NO_STEP_US ? BTN_LEFT : t>=2*NO_STEP_US && t<3*NO_STEP_US ? prompt_no.confirm : 0;
         if (t>=4*NO_STEP_US) prompt_no.active=0; /* the window is still open: the key may try again */
         return;
     }
@@ -526,12 +594,51 @@ static void exit_prompt_no(PadData *d) {
     }
 }
 
+/* Escape on the main menu asks "Exit the game?" as F4 does (runtime_exit_prompt.c) instead of being
+ * Circle, which does nothing there. Only a new press of the Escape key alone counts: a gamepad's
+ * Circle, another key mapped to Circle or the pad file never does. The Circle of that press stays
+ * hidden until Escape is let go, so neither the main menu nor the prompt (where Circle answers No)
+ * sees it; the next press answers No (exit_prompt_no), and holding it on does not ask again. In a
+ * song the same press is Options instead, which pauses it, for as long as Escape is held; on the
+ * pause menu, results and everywhere else it stays Circle. */
+static struct { bool down, held; uint32_t as; } escape_key;
+static void escape_exit_prompt(PadData *d, bool escape) {
+    const bool pressed=escape && !escape_key.down;
+    escape_key.down=escape;
+    if (escape_key.held) {
+        if (escape) { d->buttons=(d->buttons&~BTN_CIRCLE)|escape_key.as; return; }
+        escape_key.held=false;
+    }
+    if (!pressed) return;
+    if (runtime_exit_prompt_escape_ready()) { runtime_exit_prompt_escape(); escape_key.as=0; }
+    else if (runtime_exit_prompt_song_ready()) escape_key.as=BTN_OPTIONS;
+    else return;
+    escape_key.held=true;
+    d->buttons=(d->buttons&~BTN_CIRCLE)|escape_key.as;
+}
+
+/* A gamepad's View (Create on a DualSense, Minus on a Switch pad: its touchpad click) asks
+ * "Exit the game?" on the main menu as Escape does, so a pad can exit without the keyboard; while
+ * the prompt is open its next press is Options there, which answers No (exit_prompt_no). Its click
+ * stays hidden until it is let go; everywhere else it clicks the touchpad as before. The pad file's
+ * touchpad stands in for it; the keyboard's T stays a click. */
+static struct { bool down, held; } view_key;
+static void view_exit_prompt(PadData *d, bool view) {
+    const bool pressed=view && !view_key.down;
+    view_key.down=view;
+    if (view_key.held && !view) view_key.held=false;
+    if (pressed && runtime_exit_prompt_open()) { d->buttons|=BTN_OPTIONS; view_key.held=true; }
+    else if (pressed && runtime_exit_prompt_escape_ready()) { runtime_exit_prompt_escape(); view_key.held=true; }
+    if (view_key.held) d->buttons&=~CLICK;
+}
+
 /* After a dialog closes, buttons still held (the Cross that accepted a name) stay hidden until
  * released: the game would take them as a new press. */
 static int hold_after_capture;
 static void sample(PadData *d) {
     pthread_mutex_lock(&host_lock);
     *d=host_sample;
+    bool escape=host_escape, view=host_view;
     pthread_mutex_unlock(&host_lock);
     if (!d->connected) { /* before the host thread's first sample */
         d->left_x=d->left_y=d->right_x=d->right_y=128;
@@ -542,15 +649,21 @@ static void sample(PadData *d) {
     if (theatrhythm_gpu_overlay_captures_input()) { hold_after_capture=1; click.active=false; return; }
     record_sample(d); /* the click sources as they are: a replay plays them again */
     read_inject();
-    if (injected.device>=0) runtime_button_icons_input(injected.device);
+    if (injected.device>=0) used(injected.device);
+    const uint32_t sampled=d->buttons;
     replay_sample(d);
+    if (d->buttons!=sampled || !escape_alone(true,injected.buttons)) escape=false; /* a replay or the pad file */
     d->buttons|=injected.buttons;
     if (injected.buttons & BTN_L2) d->l2=255;
     if (injected.buttons & BTN_R2) d->r2=255;
     uint8_t *axes[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
     for (int i=0;i<4;++i) if (injected.stick[i]>=0) *axes[i]=(uint8_t)injected.stick[i];
+    view_exit_prompt(d,view || (injected.buttons & CLICK));
     play_click(d);
+    escape_exit_prompt(d,escape);
     exit_prompt_no(d);
+    /* Cross and Circle wait while the confirm layout settles (runtime_confirm_layout.c). */
+    if (!runtime_confirm_layout_settled()) d->buttons&=~(BTN_CROSS|BTN_CIRCLE);
     if (hold_after_capture) {
         if (d->buttons) d->buttons=0;
         else hold_after_capture=0;
@@ -590,6 +703,7 @@ static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
     sample(data); ++reads;
     note_call(SLOW_READ,start);
     pthread_mutex_unlock(&lock);
+    runtime_tffscores_buttons((data->buttons&(BTN_CROSS|BTN_CIRCLE))!=0); /* the results' picture, now */
     return 0;
 }
 /* Buffered read: the port samples once per call, so one entry is returned. */

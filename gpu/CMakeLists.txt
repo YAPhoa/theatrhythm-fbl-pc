@@ -161,7 +161,7 @@ set_target_properties(atrac9 PROPERTIES C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATI
 # isa_emulate runs inside guest code: no XMM/YMM.
 set_source_files_properties(../src/isa_emulate.c PROPERTIES COMPILE_OPTIONS "-mgeneral-regs-only")
 add_executable(theatrhythm-fbl ../src/probe.c ${THEATRHYTHM_RUNTIME} ${THEATRHYTHM_COMPAT} ../src/cpu_check.c
-    ../src/vulkan_smoke.c ../src/isa_rewrite.c ../src/isa_emulate.c ../src/launch.c)
+    ../src/vulkan_smoke.c ../src/isa_rewrite.c ../src/isa_emulate.c ../src/launch.c ../src/cloud_save.c ../src/cloud_sync.c)
 set_target_properties(theatrhythm-fbl PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
 target_compile_options(theatrhythm-fbl PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror>)
 target_include_directories(theatrhythm-fbl PRIVATE .. ../src)
@@ -169,23 +169,35 @@ target_link_libraries(theatrhythm-fbl PRIVATE theatrhythm_gpu atrac9 -pthread)
 if (WIN32)
     enable_language(RC)
     target_sources(theatrhythm-fbl PRIVATE ../packaging/windows/theatrhythm-fbl.rc)
-    target_link_libraries(theatrhythm-fbl PRIVATE onecore bcrypt ws2_32)
+    set_source_files_properties(../packaging/windows/theatrhythm-fbl.rc PROPERTIES OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../packaging/windows/theatrhythm-fbl.manifest;${CMAKE_CURRENT_SOURCE_DIR}/../packaging/windows/theatrhythm-fbl.ico")
+    target_link_libraries(theatrhythm-fbl PRIVATE onecore bcrypt ws2_32 winhttp)
     # The PS4 range (64 GiB - 1 TiB) must stay free: no high-entropy ASLR for heaps and stacks.
     # The guest main thread runs on the process stack: 16 MiB, committed (no stack probes).
     target_link_options(theatrhythm-fbl PRIVATE -Wl,--disable-high-entropy-va "SHELL:-Xlinker --stack -Xlinker 16777216,16777216")
     # theatrhythm-setup.exe (setup/): sets up a release folder (tools/package.py) from a player's dump.
     # Linked statically, so it starts without the MSYS2 DLLs.
-    add_executable(theatrhythm-setup WIN32 ../setup/main.cpp ../setup/setup.cpp ../setup/setup.rc)
+    add_executable(theatrhythm-setup WIN32 ../setup/main.cpp ../setup/setup.cpp ../setup/login.cpp ../setup/setup.rc)
     target_compile_definitions(theatrhythm-setup PRIVATE UNICODE _UNICODE)
     target_link_options(theatrhythm-setup PRIVATE -municode -static)
-    target_link_libraries(theatrhythm-setup PRIVATE comctl32 ole32 shell32 uuid)
+    target_link_libraries(theatrhythm-setup PRIVATE comctl32 ole32 shell32 uuid ws2_32)
 else()
     # Not PIE: host heap objects handed to the guest stay in the brk heap, below 1 TiB (probe.c main).
     set_target_properties(theatrhythm-fbl PROPERTIES POSITION_INDEPENDENT_CODE OFF)
     target_link_options(theatrhythm-fbl PRIVATE -no-pie)
     target_link_libraries(theatrhythm-fbl PRIVATE ${CMAKE_DL_LIBS} m)
-    # theatrhythm-setup (setup/): the same install, asking in a terminal or with the desktop's dialogs (SDL).
-    add_executable(theatrhythm-setup ../setup/main_linux.cpp ../setup/setup.cpp)
+    # theatrhythm-setup (setup/): the same install in a window like the Windows one: Dear ImGui on
+    # SDL3's renderer, with the overlay's font embedded (it asks in the terminal when there is no display).
+    add_executable(theatrhythm-setup ../setup/main_linux.cpp ../setup/setup.cpp ../setup/login.cpp
+        third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
+        third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl3.cpp
+        third_party/imgui/backends/imgui_impl_sdlrenderer3.cpp third_party/imgui/misc/cpp/imgui_stdlib.cpp)
+    target_include_directories(theatrhythm-setup PRIVATE third_party/imgui third_party/imgui/backends
+        third_party/imgui/misc/cpp)
+    target_compile_definitions(theatrhythm-setup PRIVATE
+        THEATRHYTHM_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf")
+    set_source_files_properties(../setup/main_linux.cpp PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf")
     target_link_libraries(theatrhythm-setup PRIVATE PkgConfig::SDL3)
 endif()
 # theatrhythm: runtime unit tests (ninja -C out/gpu mp3-test videodec-test services-test).
@@ -224,7 +236,8 @@ set_target_properties(isa-emulate-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF
 target_compile_options(isa-emulate-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(isa-emulate-test PRIVATE .. ../src)
 # Stubs and patched sites run for real in an RWX region; the fixture path is the first argument.
-add_executable(isa-stub-test EXCLUDE_FROM_ALL ../tests/test_isa_stub.c ../src/isa_rewrite.c ../src/isa_emulate.c)
+add_executable(isa-stub-test EXCLUDE_FROM_ALL ../tests/test_isa_stub.c ../src/isa_rewrite.c ../src/isa_emulate.c
+    ../src/runtime_host.c)
 set_source_files_properties(../tests/test_isa_stub.c PROPERTIES COMPILE_OPTIONS "-mbmi;-mlzcnt")
 set_target_properties(isa-stub-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
 target_compile_options(isa-stub-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
@@ -293,6 +306,9 @@ target_include_directories(async-compiler-test PRIVATE shadps4)
 add_executable(warmup-inbox-test EXCLUDE_FROM_ALL ../tests/test_warmup_inbox.cpp)
 target_compile_options(warmup-inbox-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(warmup-inbox-test PRIVATE shadps4)
+add_executable(hle-thread-test EXCLUDE_FROM_ALL ../tests/test_hle_thread.cpp)
+target_compile_options(hle-thread-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(hle-thread-test PRIVATE shim shadps4)
 add_executable(wave-stats-test EXCLUDE_FROM_ALL ../tests/test_wave_stats.cpp)
 target_compile_options(wave-stats-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(wave-stats-test PRIVATE shadps4)

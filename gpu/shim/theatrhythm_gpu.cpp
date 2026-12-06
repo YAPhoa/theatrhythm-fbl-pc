@@ -441,14 +441,6 @@ extern "C" int theatrhythm_gpu_overlay_captures_input(void) {
     return TheatrhythmOverlay::CapturesInput() ? 1 : 0;
 }
 
-extern "C" void theatrhythm_display_settings_open(void) {
-    TheatrhythmOverlay::OpenDisplaySettings();
-}
-
-extern "C" int theatrhythm_display_settings_is_open(void) {
-    return TheatrhythmOverlay::DisplaySettingsOpen() ? 1 : 0;
-}
-
 extern "C" int theatrhythm_gpu_take_exit_request(void) {
     return TheatrhythmOverlay::TakeExitRequest() ? 1 : 0;
 }

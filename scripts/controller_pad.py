@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Build the game's Controller atlas bundle with an Xbox pad in place of the DualShock 4.
+"""Build the game's Controller atlas bundle with an Xbox or Switch pad in place of the DualShock 4.
 
     python scripts/controller_pad.py GAME --out OUT
 
 The pad the Live Info panel and the tutorial show is drawn from one sprite atlas, a 512x512 BC7
-texture in Media/StreamingAssets/aa/PS4/<PAD_BUNDLE> (not encrypted). assets/controller_pad/xbox.bc7
-(encoded by tools/encode_controller_pad.py) holds new blocks for the two base sprites' areas
-(REGIONS); the red highlight sprites stay the game's. This writes OUT/controller_pad/xbox.bundle,
-the game's bundle with those blocks in its atlas, blocks stored uncompressed, the catalog's CRC
-kept the way scripts/button_icons.py keeps it, and OUT/controller_pad/{ps4,xbox}.texture, each
-atlas's data as it lands in guest memory. The runtime swaps the atlas with the button icons
+texture in Media/StreamingAssets/aa/PS4/<PAD_BUNDLE> (not encrypted). Each
+assets/controller_pad/<set>.bc7 (xbox, and switch: the same pad with Switch letters, encoded by
+tools/encode_controller_pad.py) holds new blocks for the two base sprites' areas and the L1 and
+L2 highlights' (REGIONS): the bumpers and triggers get highlights drawn as the Xbox ones, the other
+red highlights stay the game's. For each this writes OUT/controller_pad/<set>.bundle, the game's
+bundle with those blocks in its atlas, blocks stored uncompressed, the catalog's CRC kept the way
+scripts/button_icons.py keeps it, and OUT/controller_pad/<set>.texture (ps4 for the game's own),
+each atlas's data as it lands in guest memory. The runtime swaps the atlas with the button icons
 (src/runtime_button_icons.c) and moves the highlights onto the Xbox pad (src/runtime_xbox_pad.c).
 
 No third-party modules or Python dependencies.
@@ -23,15 +25,18 @@ import zlib
 from button_icons import forge_crc, read_bundle, write_bundle
 
 PORT = Path(__file__).resolve().parent.parent
-ASSET = PORT / 'assets' / 'controller_pad' / 'xbox.bc7'
+ASSETS = PORT / 'assets' / 'controller_pad'
+ASSET = ASSETS / 'xbox.bc7'
 PAD_BUNDLE = 'Media/StreamingAssets/aa/PS4/d9bc0bbf58d9e64cfb82c0837f3ab818.bundle'
 PAD_CRC = 523538824  # catalog.json m_Crc of PAD_BUNDLE (CUSA32853 v01.00 and v01.04)
 BLOCKS = 128  # blocks per row and column of the 512x512 atlas
 BLOCK_BYTES = 16
 TEXTURE_BYTES = BLOCKS * BLOCKS * BLOCK_BYTES
-# Block x, block y (rows from the bottom), width, height: Base_01's texture rect (0, 0, 504, 279)
-# and Base_02's (0, 287, 232, 124), rounded out to whole blocks. Nothing else is drawn in them.
-REGIONS = ((0, 0, 126, 70), (0, 71, 58, 32))
+# Block x, block y (rows from the bottom), width, height: Base_01's texture rect (0, 0, 504, 279),
+# Base_02's (0, 287, 232, 124), Controller_DualShock_L1_01's (314, 287, 71, 35) and
+# Controller_DualShock_L2_01's (70, 418, 60, 37), rounded out to whole blocks. Nothing else is drawn
+# in them.
+REGIONS = ((0, 0, 126, 70), (0, 71, 58, 32), (78, 71, 19, 10), (17, 104, 16, 10))
 PATCH_BYTES = sum(w * h for _, _, w, h in REGIONS) * BLOCK_BYTES
 # The last block of the tiled data is the sheet's top right corner, which no sprite uses. BC7 mode 6
 # with every endpoint 0 decodes to transparent black whatever its index bits, so its last 4 bytes
@@ -105,21 +110,31 @@ def main():
     folder.mkdir(parents=True, exist_ok=True)  # run.py: prepared, even with nothing to build
     source = a.game / PAD_BUNDLE
     if not source.is_file():
-        print(f'Xbox pad: {source} not found, keeping the DualShock 4')
-        return 0
-    if not ASSET.is_file():
-        print(f'Xbox pad: {ASSET} not found, keeping the DualShock 4')
+        print(f'Controller pad: {source} not found, keeping the DualShock 4')
         return 0
     original = source.read_bytes()
     try:
-        bundle = build(original, ASSET.read_bytes())
+        crc = zlib.crc32(read_bundle(original)['stream'])
+        if crc != PAD_CRC: raise ValueError(f'Controller bundle CRC {crc} is not {PAD_CRC}: another game version?')
+        ps4 = texture_of(original)
     except ValueError as e:
-        print(f'Xbox pad: {source}: {e}; keeping the DualShock 4')
+        print(f'Controller pad: {source}: {e}; keeping the DualShock 4')
         return 0
-    (folder / 'ps4.texture').write_bytes(texture_of(original))
-    (folder / 'xbox.texture').write_bytes(texture_of(bundle))
-    (folder / 'xbox.bundle').write_bytes(bundle)
-    print(f'Xbox pad: {folder / "xbox.bundle"} ({len(bundle)} bytes)')
+    patches = sorted(ASSETS.glob('*.bc7'))
+    if not patches:
+        print(f'Controller pad: no drawings in {ASSETS}, keeping the DualShock 4')
+        return 0
+    (folder / 'ps4.texture').write_bytes(ps4)
+    for patch in patches:
+        try:
+            bundle = build(original, patch.read_bytes())
+        except ValueError as e:
+            print(f'Controller pad: {patch.stem}: {e}; keeping the DualShock 4')
+            continue
+        target = folder / f'{patch.stem}.bundle'
+        target.write_bytes(bundle)
+        (folder / f'{patch.stem}.texture').write_bytes(texture_of(bundle))
+        print(f'Controller pad: {target} ({len(bundle)} bytes)')
     return 0
 
 

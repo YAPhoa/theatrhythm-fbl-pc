@@ -112,6 +112,15 @@ public:
         submit_cv.wait(lk, [this] { return num_submits == 0; });
     }
 
+    /// theatrhythm: waits until the command processor has decoded every submission (num_submits
+    /// 0: guest memory its draws read is captured), for at most `timeout`. False on timeout: a
+    /// submission can wait on a label the guest writes only later.
+    template <typename Duration>
+    bool WaitDecoded(Duration timeout) noexcept {
+        std::unique_lock lk{submit_mutex};
+        return submit_cv.wait_for(lk, timeout, [this] { return num_submits == 0; });
+    }
+
     /// theatrhythm: also the draw recording thread and the fences it deferred are done (see
     /// work_retired). sceGnmSubmitDone does not block the guest when this is true.
     bool IsGpuIdle() const {

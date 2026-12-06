@@ -3,13 +3,15 @@
 // Theatrhythm Final Bar Line dump, so the game starts from theatrhythm-fbl.exe or a desktop shortcut.
 //
 // With no arguments it opens a window: the game folder (the dump), the save folder, an optional extra
-// DLC folder, whether to skip the logos and the opening movie (settings.ini skip_opening), Install and Exit; after an
-// install it offers a desktop shortcut. Run it again to change a folder, or after unpacking a newer
-// release over the folder.
-// With arguments it installs from the command line:
+// DLC folder, an optional TFFScores sign-in and cloud sync (settings.ini tffscores_cloud_sync), Install and Exit; after an
+// install it offers a desktop shortcut. theatrhythm-fbl.exe opens it when paths.ini is missing or
+// names a game folder that is gone; run it again to change a folder.
+// With --patch (theatrhythm-fbl.exe, when game\ isn't prepared for this release and this dump) it
+// prepares game\ again from paths.ini's folders, without a window or questions: 0 when done.
+// With other arguments it installs from the command line:
 //
 //     theatrhythm-setup.exe --game <dump or eboot.bin> [--save <folder>] [--copy-saves]
-//                           [--dlc <folder>|--no-dlc] [--skip-opening|--play-opening]
+//                           [--dlc <folder>|--no-dlc] [--cloud-sync|--no-cloud-sync]
 //                           [--shortcut <folder>|desktop]
 
 #include "setup.h"
@@ -19,7 +21,9 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 
+#include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -29,14 +33,6 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr wchar_t kTitle[] = L"Theatrhythm Final Bar Line setup";
-
-// The old save folder to copy from when the save folder changes and only the old one has saves.
-std::optional<fs::path> saves_to_move(const fs::path& root, const fs::path& save) {
-    auto old = setup::remembered_paths(root);
-    if (!old || setup::same_path(old->save, save) || !setup::has_saves(old->save) || setup::has_saves(save))
-        return std::nullopt;
-    return old->save;
-}
 
 // --- command line -------------------------------------------------------------------------------
 
@@ -56,6 +52,8 @@ public:
         }
     }
     void out(const std::wstring& s) const { write(out_, s + L"\n"); }
+    // Something reads what is written: a parent's handles or a console.
+    bool attached() const { return out_ && out_ != INVALID_HANDLE_VALUE; }
     void err(const std::wstring& s) const { write(err_, s + L"\n"); }
 
 private:
@@ -76,64 +74,20 @@ private:
     HANDLE err_ = nullptr;
 };
 
-constexpr wchar_t kUsage[] =
-    L"usage: theatrhythm-setup.exe --game <dump or eboot.bin> [--save <folder>] [--copy-saves]\n"
-    L"                             [--dlc <folder>|--no-dlc] [--skip-opening|--play-opening]\n"
-    L"                             [--shortcut <folder>|desktop]\n"
-    L"  --game        the decrypted game dump (eboot.bin, sce_module, sce_sys, Media); only ever read\n"
-    L"  --save        where your saves go (default: the one paths.ini names, else save\\ here)\n"
-    L"  --copy-saves  when --save changes, copy the saves from the old save folder\n"
-    L"  --dlc         one more folder of DLC to read, e.g. shadPS4's addcont (default: the one\n"
-    L"                paths.ini names); --no-dlc reads only the save folder's addcont\n"
-    L"  --skip-opening, --play-opening\n"
-    L"                start at the title screen without the start-up logos and the opening\n"
-    L"                movie, or play them again\n"
-    L"                (settings.ini skip_opening; default: leave it as it is)\n"
-    L"  --shortcut    also write the game's shortcut into this folder, or onto the Desktop\n"
-    L"Sets up the folder this exe is in. With no arguments, opens the setup window.";
-
 int run_cli(const std::vector<std::wstring>& args) {
     Console con;
-    std::wstring game, save, shortcut, dlc;
-    bool copy_saves = false, no_dlc = false;
-    std::optional<bool> skip_opening;
-    for (size_t i = 0; i < args.size(); ++i) {
-        const std::wstring& a = args[i];
-        std::wstring* value = a == L"--game"       ? &game
-                              : a == L"--save"     ? &save
-                              : a == L"--shortcut" ? &shortcut
-                              : a == L"--dlc"      ? &dlc
-                                                   : nullptr;
-        if (value && i + 1 < args.size()) {
-            *value = args[++i];
-        } else if (a == L"--copy-saves") {
-            copy_saves = true;
-        } else if (a == L"--skip-opening" || a == L"--play-opening") {
-            skip_opening = a == L"--skip-opening";
-        } else if (a == L"--no-dlc") {
-            no_dlc = true;
-        } else {
-            con.err(a == L"--help" || a == L"-h" ? kUsage : std::wstring(kUsage) + L"\n\nunexpected: " + a);
-            return 2;
-        }
-    }
-    if (game.empty()) {
-        con.err(std::wstring(kUsage) + L"\n\n--game is required");
+    std::wstring error;
+    std::optional<setup::CliArgs> cli = setup::parse_cli(args, error);
+    if (!cli) {
+        con.err(error);
         return 2;
     }
     try {
-        setup::Options opt;
-        opt.root = setup::exe_folder();
-        opt.game = game;
-        auto old = setup::remembered_paths(opt.root);
-        opt.save = !save.empty() ? fs::path(save) : old ? old->save : setup::default_save();
-        opt.dlc = no_dlc ? fs::path() : !dlc.empty() ? fs::path(dlc) : old ? old->dlc : fs::path();
-        if (copy_saves)
-            opt.copy_saves_from = saves_to_move(opt.root, opt.save);
-        opt.skip_opening = skip_opening;
-        fs::path exe = setup::install(opt, [&](const std::wstring& line) { con.out(line); });
-        if (!shortcut.empty()) {
-            fs::path lnk = (shortcut == L"desktop" ? setup::desktop_folder() : fs::path(shortcut)) / setup::kShortcutName;
+        auto log = [&](const std::wstring& line) { con.out(line); };
+        fs::path exe = setup::install(setup::cli_options(setup::exe_folder(), *cli), log);
+        if (!cli->shortcut.empty()) {
+            fs::path folder = cli->shortcut == L"desktop" ? setup::desktop_folder() : fs::path(cli->shortcut);
+            fs::path lnk = folder / setup::kShortcutName;
             setup::create_shortcut(exe, lnk);
             con.out(L"shortcut " + lnk.wstring());
         }
@@ -141,6 +95,24 @@ int run_cli(const std::vector<std::wstring>& args) {
         return 0;
     } catch (const setup::Error& e) {
         con.err(e.message);
+        return 1;
+    }
+}
+
+// --- --patch ------------------------------------------------------------------------------------
+
+// theatrhythm-fbl.exe found game\ not prepared for this release or this dump: prepares it again from
+// paths.ini's folders, without a window. Its lines go where the game's do; when nobody reads them (a
+// start from Explorer), an error also shows in a message box. 0 when done.
+int run_patch() {
+    Console con;
+    try {
+        setup::patch(setup::exe_folder(), [&](const std::wstring& line) { con.out(line); });
+        return 0;
+    } catch (const setup::Error& e) {
+        con.err(e.message);
+        if (!con.attached())
+            MessageBoxW(nullptr, e.message.c_str(), kTitle, MB_OK | MB_ICONERROR);
         return 1;
     }
 }
@@ -156,18 +128,29 @@ enum : int {
     kDlcBrowse,
     kLog,
     kPlay,
-    kSkipOpening,
+    kLogin,
+    kLogout,
+    kCloudSync,
 };
 enum : UINT {
     kMsgLog = WM_APP + 1, // lParam: std::wstring* line
     kMsgDone,             // wParam: 1 ok; lParam: std::wstring* exe path or error
+    kMsgOpenUrl,          // lParam: std::wstring* the TFFScores login page, for the browser
+    kMsgLogin,            // wParam: 1 logged in (lParam: setup::Login*), 0 not (lParam: std::wstring* error or empty)
 };
 
 struct Ui {
     HWND wnd = nullptr;
-    HWND game = nullptr, save = nullptr, dlc = nullptr, skip_opening = nullptr, log = nullptr, play = nullptr;
+    HWND game = nullptr, save = nullptr, dlc = nullptr, log = nullptr, play = nullptr;
+    HWND login_status = nullptr, login = nullptr, logout = nullptr, login_hint = nullptr, cloud_sync = nullptr;
+    std::string token;                               // the TFFScores token Install writes; never shown
+    std::string saved_token;                         // the one the save folder has (since the last Install)
+    std::string username;                            // who signed in (the token file's second line)
+    std::wstring status_rich, hint_rich;             // the TFFScores status and hint; \x01 toggles bold
+    std::shared_ptr<std::atomic<bool>> login_cancel; // set while a browser login waits
+    std::wstring login_url;                          // its page, for Sign in again
     std::vector<HWND> inputs; // disabled while installing (Play Game too, and until the folder is set up)
-    HFONT font = nullptr;
+    HFONT font = nullptr, bold = nullptr;
     UINT dpi = 96;
     bool busy = false;
     fs::path root;
@@ -189,6 +172,55 @@ void append_log(const std::wstring& line) {
     int end = GetWindowTextLengthW(ui.log);
     SendMessageW(ui.log, EM_SETSEL, end, end);
     SendMessageW(ui.log, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>((line + L"\r\n").c_str()));
+    // The scroll bar only once there is something to scroll to (the log keeps its last line in view).
+    ShowScrollBar(ui.log, SB_VERT, SendMessageW(ui.log, EM_GETFIRSTVISIBLELINE, 0, 0) > 0);
+}
+
+// The TFFScores box for the sign-in state. Status and hint are owner-drawn (draw_rich) for their bold
+// words; their plain text is the controls' own (screen readers).
+void show_login() {
+    const setup::LoginView v = setup::login_view(ui.login_cancel != nullptr, ui.token, ui.saved_token, ui.username);
+    ui.status_rich = v.status;
+    ui.hint_rich = v.hint;
+    SetWindowTextW(ui.login_status, setup::plain(v.status).c_str());
+    SetWindowTextW(ui.login_hint, setup::plain(v.hint).c_str());
+    InvalidateRect(ui.login_status, nullptr, TRUE);
+    InvalidateRect(ui.login_hint, nullptr, TRUE);
+    SetWindowTextW(ui.login, v.sign_in.c_str());
+    ShowWindow(ui.login, v.sign_in_shown ? SW_SHOW : SW_HIDE);
+    SetWindowTextW(ui.logout, v.sign_out.c_str());
+    EnableWindow(ui.logout, !ui.busy && v.sign_out_enabled);
+    if (ui.token.empty())
+        SendMessageW(ui.cloud_sync, BM_SETCHECK, BST_UNCHECKED, 0);
+    EnableWindow(ui.cloud_sync, !ui.busy && v.sync_enabled);
+}
+
+// An owner-drawn label: `rich` (\x01 toggles bold) in `color`.
+void draw_rich(const DRAWITEMSTRUCT& d, const std::wstring& rich, COLORREF color) {
+    HDC dc = d.hDC;
+    RECT r = d.rcItem;
+    FillRect(dc, &r, GetSysColorBrush(COLOR_BTNFACE));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    int x = r.left;
+    HGDIOBJ old_font = SelectObject(dc, ui.font);
+    bool bold = false;
+    for (size_t i = 0; i <= rich.size();) {
+        size_t j = rich.find(L'\x01', i);
+        if (j == std::wstring::npos)
+            j = rich.size();
+        const std::wstring part = rich.substr(i, j - i);
+        SelectObject(dc, bold ? ui.bold : ui.font);
+        RECT at = {x, r.top, r.right, r.bottom};
+        DrawTextW(dc, part.c_str(), static_cast<int>(part.size()), &at,
+                  DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SIZE size{};
+        GetTextExtentPoint32W(dc, part.c_str(), static_cast<int>(part.size()), &size);
+        x += size.cx;
+        bold = !bold;
+        i = j + 1;
+    }
+    SelectObject(dc, old_font);
 }
 
 void set_busy(bool busy) {
@@ -196,6 +228,7 @@ void set_busy(bool busy) {
     for (HWND h : ui.inputs)
         EnableWindow(h, !busy);
     EnableWindow(ui.play, !busy && setup::ready(ui.root));
+    show_login();
 }
 
 // Starts the game as a double-click would (its own folder, no console), then closes the setup.
@@ -242,28 +275,97 @@ void browse(HWND edit, const wchar_t* title) {
     dlg->Release();
 }
 
+// The login page in a small window of the browser (open_app_window), else in a tab; when it cannot open,
+// the login stops and the page is shown to copy.
+void open_login(const std::wstring& url) {
+    if (setup::open_app_window(setup::narrow(url)))
+        return;
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(ui.wnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+        if (ui.login_cancel)
+            ui.login_cancel->store(true);
+        MessageBoxW(ui.wnd, (L"Cannot open the browser. Open this page yourself:\n\n" + url).c_str(), kTitle,
+                    MB_OK | MB_ICONWARNING);
+    }
+}
+
+// Sign in...: the browser opens tffscores.com's sign-in for the game, and its answer is the token Install
+// keeps. Pressed again while it waits (Sign in again), it opens the same page once more: after the site's
+// own sign-in it shows its home page instead.
+void start_login() {
+    if (ui.login_cancel) {
+        if (!ui.login_url.empty())
+            open_login(ui.login_url);
+        return;
+    }
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    ui.login_cancel = cancel;
+    show_login();
+    append_log(setup::kLoginStarted);
+    std::thread([cancel, wnd = ui.wnd] {
+        try {
+            auto open = [wnd](const std::string& url) {
+                PostMessageW(wnd, kMsgOpenUrl, 0, reinterpret_cast<LPARAM>(new std::wstring(setup::widen(url))));
+            };
+            std::optional<setup::Login> login = setup::browser_login(open, *cancel);
+            if (login)
+                PostMessageW(wnd, kMsgLogin, 1, reinterpret_cast<LPARAM>(new setup::Login(std::move(*login))));
+            else
+                PostMessageW(wnd, kMsgLogin, 0, reinterpret_cast<LPARAM>(new std::wstring()));
+        } catch (const setup::Error& e) {
+            PostMessageW(wnd, kMsgLogin, 0, reinterpret_cast<LPARAM>(new std::wstring(e.message)));
+        }
+    }).detach();
+}
+
+void finish_login(bool ok, LPARAM lp) {
+    ui.login_cancel.reset();
+    ui.login_url.clear();
+    std::optional<setup::Login> login;
+    std::wstring error;
+    if (ok) {
+        std::unique_ptr<setup::Login> got(reinterpret_cast<setup::Login*>(lp));
+        login = std::move(*got);
+        ui.token = login->token;
+        ui.username = login->username;
+    } else {
+        std::unique_ptr<std::wstring> got(reinterpret_cast<std::wstring*>(lp));
+        error = std::move(*got);
+    }
+    show_login();
+    append_log(setup::login_result(login, error));
+    if (login)
+        SetForegroundWindow(ui.wnd);
+    else if (!error.empty())
+        MessageBoxW(ui.wnd, error.c_str(), kTitle, MB_OK | MB_ICONWARNING);
+}
+
+// Sign out: Install then removes the token, and the game stays offline. While a sign-in waits: Cancel.
+void logout() {
+    if (ui.login_cancel) {
+        ui.login_cancel->store(true);
+        return;
+    }
+    ui.token.clear();
+    ui.username.clear();
+    show_login();
+    append_log(setup::kSignedOut);
+}
+
 void start_install() {
     if (ui.busy)
         return;
-    std::wstring game = text_of(ui.game), save = text_of(ui.save), dlc = text_of(ui.dlc);
-    if (game.empty()) {
-        MessageBoxW(ui.wnd, L"Choose the game folder (your game dump).", kTitle, MB_OK | MB_ICONWARNING);
-        return;
-    }
-    if (save.empty()) {
-        MessageBoxW(ui.wnd, L"Choose where to keep your saves.", kTitle, MB_OK | MB_ICONWARNING);
-        return;
-    }
     setup::Options opt;
-    opt.root = ui.root;
-    opt.game = game;
-    opt.save = save;
-    opt.dlc = dlc;
-    opt.skip_opening = SendMessageW(ui.skip_opening, BM_GETCHECK, 0, 0) == BST_CHECKED;
     try {
-        if (auto old = saves_to_move(opt.root, opt.save)) {
-            std::wstring ask = L"Copy your saves to the new save folder?\n\nFrom: " + old->wstring() + L"\nTo: " + save;
-            int answer = MessageBoxW(ui.wnd, ask.c_str(), kTitle, MB_YESNOCANCEL | MB_ICONQUESTION);
+        opt = setup::window_options(ui.root, text_of(ui.game), text_of(ui.save), text_of(ui.dlc),
+                                    SendMessageW(ui.cloud_sync, BM_GETCHECK, 0, 0) == BST_CHECKED, ui.token, ui.username);
+    } catch (const setup::Error& e) {
+        MessageBoxW(ui.wnd, e.message.c_str(), kTitle, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    try {
+        if (auto old = setup::saves_to_move(opt.root, opt.save)) {
+            int answer = MessageBoxW(ui.wnd, setup::copy_saves_question(*old, opt.save).c_str(), kTitle,
+                                     MB_YESNOCANCEL | MB_ICONQUESTION);
             if (answer == IDCANCEL)
                 return;
             if (answer == IDYES)
@@ -295,7 +397,9 @@ void finish_install(bool ok, const std::wstring& value) {
         MessageBoxW(ui.wnd, value.c_str(), kTitle, MB_OK | MB_ICONERROR);
         return;
     }
-    append_log(L"Done. Press Play Game to start.");
+    append_log(L"Done. Click Play Game to start.");
+    ui.saved_token = setup::read_token(fs::path(text_of(ui.save)));
+    show_login();
     if (MessageBoxW(ui.wnd, L"Done!\n\nAdd a shortcut to the game on your desktop?", kTitle,
                     MB_YESNO | MB_ICONQUESTION) == IDYES) {
         try {
@@ -317,7 +421,7 @@ HWND add(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int
 }
 
 // Layout in 96-dpi units; the client area is kWidth x kHeight.
-constexpr int kWidth = 600, kHeight = 414, kMargin = 12, kButton = 90;
+constexpr int kWidth = 600, kHeight = 486, kMargin = 12, kButton = 90, kWideButton = 120;
 
 void create_controls() {
     const int edit_w = kWidth - 2 * kMargin - kButton - 6, right = kWidth - kMargin - kButton;
@@ -327,37 +431,42 @@ void create_controls() {
     add(WC_STATICW, L"Save folder:", 0, kMargin, 68, edit_w, 18, 0);
     ui.save = add(WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, kMargin, 88, edit_w, 24, kSaveEdit, WS_EX_CLIENTEDGE);
     HWND save_browse = add(WC_BUTTONW, L"Browse...", WS_TABSTOP, right, 87, kButton, 26, kSaveBrowse);
-    add(WC_STATICW, L"Extra DLC folder (optional, e.g. shadPS4's addcont; empty for none):", 0, kMargin, 124, edit_w, 18, 0);
+    add(WC_STATICW, L"Extra DLC folder (optional, e.g. shadPS4's addcont):", 0, kMargin, 124, edit_w, 18, 0);
     ui.dlc = add(WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, kMargin, 144, edit_w, 24, kDlcEdit, WS_EX_CLIENTEDGE);
     HWND dlc_browse = add(WC_BUTTONW, L"Browse...", WS_TABSTOP, right, 143, kButton, 26, kDlcBrowse);
-    ui.skip_opening = add(WC_BUTTONW, L"Skip the opening movie (set skip_opening=0 in settings.ini to bring it back)",
-                          WS_TABSTOP | BS_AUTOCHECKBOX, kMargin, 180, kWidth - 2 * kMargin, 22, kSkipOpening);
-    ui.log = add(WC_EDITW, L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, kMargin, 210,
-                 kWidth - 2 * kMargin, 150, kLog, WS_EX_CLIENTEDGE);
-    ui.play = add(WC_BUTTONW, L"Play Game", WS_TABSTOP, right - 2 * (kButton + 6), 374, kButton, 28, kPlay);
-    HWND install = add(WC_BUTTONW, L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, right - kButton - 6, 374, kButton, 28, IDOK);
-    HWND exit = add(WC_BUTTONW, L"Exit", WS_TABSTOP, right, 374, kButton, 28, IDCANCEL);
-    ui.inputs = {ui.game, game_browse, ui.save, save_browse, ui.dlc, dlc_browse, ui.skip_opening, install, exit};
+    // The TFFScores box: a description, the status row, cloud sync and a hint, inset 12 from the box.
+    HWND group = add(WC_BUTTONW, L"TFFScores (Optional)", BS_GROUPBOX, kMargin, 180, kWidth - 2 * kMargin, 130, 0);
+    SendMessageW(group, WM_SETFONT, reinterpret_cast<WPARAM>(ui.bold), FALSE);
+    const int inner = 2 * kMargin, inner_right = kWidth - 2 * kMargin;
+    add(WC_STATICW, L"Automatically upload new personal bests to tffscores.com.", 0, inner, 200, inner_right - inner, 18, 0);
+    const int logout_x = inner_right - kButton, login_x = logout_x - 6 - kWideButton;
+    ui.login_status = add(WC_STATICW, L"", SS_OWNERDRAW, inner, 227, login_x - 6 - inner, 20, 0);
+    ui.login = add(WC_BUTTONW, L"Sign in...", WS_TABSTOP, login_x, 224, kWideButton, 26, kLogin);
+    ui.logout = add(WC_BUTTONW, L"Sign out", WS_TABSTOP, logout_x, 224, kButton, 26, kLogout);
+    ui.cloud_sync = add(WC_BUTTONW, L"Sync save data from tffscores.com",
+                        WS_TABSTOP | BS_AUTOCHECKBOX, inner, 256, inner_right - inner, 22, kCloudSync);
+    ui.login_hint = add(WC_STATICW, L"", SS_OWNERDRAW, inner, 282, inner_right - inner, 18, 0);
+    HWND log_label = add(WC_STATICW, L"Installer Log", 0, kMargin, 320, kWidth - 2 * kMargin, 18, 0);
+    SendMessageW(log_label, WM_SETFONT, reinterpret_cast<WPARAM>(ui.bold), FALSE);
+    // The log: output on white (WM_CTLCOLORSTATIC).
+    ui.log = add(WC_EDITW, L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, kMargin, 340,
+                 kWidth - 2 * kMargin, 94, kLog, WS_EX_CLIENTEDGE);
+    ui.play = add(WC_BUTTONW, L"Play Game", WS_TABSTOP, right - 2 * (kButton + 6), 446, kButton, 28, kPlay);
+    HWND install = add(WC_BUTTONW, L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, right - kButton - 6, 446, kButton, 28, IDOK);
+    HWND exit = add(WC_BUTTONW, L"Exit", WS_TABSTOP, right, 446, kButton, 28, IDCANCEL);
+    ShowScrollBar(ui.log, SB_VERT, FALSE);
+    ui.inputs = {ui.game, game_browse, ui.save, save_browse, ui.dlc, dlc_browse, ui.login, install, exit};
     set_busy(false);
 
-    // Start from what the last install chose (paths.ini here, else the per-user copy), else an empty
-    // game folder and save\ here.
-    std::optional<setup::Paths> paths;
-    try {
-        paths = setup::remembered_paths(ui.root);
-    } catch (const setup::Error&) {
-    }
-    fs::path game = paths ? paths->game : fs::path();
-    fs::path save = paths ? paths->save : setup::default_save();
-    SetWindowTextW(ui.game, game.c_str());
-    SetWindowTextW(ui.save, save.c_str());
-    if (paths)
-        SetWindowTextW(ui.dlc, paths->dlc.c_str());
-    // What settings.ini says now; Install writes the box's state, so unticking it brings the movie back.
-    SendMessageW(ui.skip_opening, BM_SETCHECK, setup::skip_opening(ui.root, save) ? BST_CHECKED : BST_UNCHECKED, 0);
-    append_log(setup::ready(ui.root) ? L"The game is set up. Press Play Game, or pick new folders and press Install."
-               : paths              ? L"This version isn't set up yet. Press Install."
-                                    : L"Pick the folders, then press Install.");
+    const setup::Choices c = setup::current_choices(ui.root);
+    SetWindowTextW(ui.game, c.game.c_str());
+    SetWindowTextW(ui.save, c.save.c_str());
+    SetWindowTextW(ui.dlc, c.dlc.c_str());
+    SendMessageW(ui.cloud_sync, BM_SETCHECK, c.cloud_sync ? BST_CHECKED : BST_UNCHECKED, 0);
+    ui.token = ui.saved_token = c.token;
+    ui.username = c.username;
+    show_login();
+    append_log(c.first_line);
 }
 
 LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -374,6 +483,12 @@ LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!ui.busy)
                 DestroyWindow(wnd);
             return 0;
+        case kLogin:
+            start_login();
+            return 0;
+        case kLogout:
+            logout();
+            return 0;
         case kGameBrowse:
             browse(ui.game, L"Select the game folder (the one with eboot.bin)");
             return 0;
@@ -386,11 +501,23 @@ LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_CTLCOLORSTATIC:
-        if (reinterpret_cast<HWND>(lp) == ui.log) { // the read-only log reads as a text box, not a label
+        if (reinterpret_cast<HWND>(lp) == ui.log) { // the read-only log on white, as on Linux
             SetBkColor(reinterpret_cast<HDC>(wp), GetSysColor(COLOR_WINDOW));
             return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
         }
         break;
+    case WM_DRAWITEM: {
+        const auto& d = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+        if (d.hwndItem == ui.login_status) {
+            draw_rich(d, ui.status_rich, GetSysColor(COLOR_WINDOWTEXT));
+            return TRUE;
+        }
+        if (d.hwndItem == ui.login_hint) {
+            draw_rich(d, ui.hint_rich, GetSysColor(COLOR_GRAYTEXT));
+            return TRUE;
+        }
+        break;
+    }
     case kMsgLog: {
         std::unique_ptr<std::wstring> line(reinterpret_cast<std::wstring*>(lp));
         append_log(*line);
@@ -401,11 +528,22 @@ LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         finish_install(wp == 1, *value);
         return 0;
     }
+    case kMsgOpenUrl: {
+        std::unique_ptr<std::wstring> url(reinterpret_cast<std::wstring*>(lp));
+        ui.login_url = *url;
+        open_login(ui.login_url);
+        return 0;
+    }
+    case kMsgLogin:
+        finish_login(wp == 1, lp);
+        return 0;
     case WM_CLOSE:
         if (!ui.busy)
             DestroyWindow(wnd);
         return 0;
     case WM_DESTROY:
+        if (ui.login_cancel)
+            ui.login_cancel->store(true);
         PostQuitMessage(0);
         return 0;
     }
@@ -421,6 +559,9 @@ int run_window(HINSTANCE inst) {
     ncm.cbSize = sizeof(ncm);
     SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, ui.dpi);
     ui.font = CreateFontIndirectW(&ncm.lfMessageFont);
+    LOGFONTW bold = ncm.lfMessageFont;
+    bold.lfWeight = FW_SEMIBOLD;
+    ui.bold = CreateFontIndirectW(&bold);
 
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.lpfnWndProc = wnd_proc;
@@ -448,6 +589,7 @@ int run_window(HINSTANCE inst) {
         DispatchMessageW(&msg);
     }
     DeleteObject(ui.font);
+    DeleteObject(ui.bold);
     return 0;
 }
 
@@ -458,6 +600,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::vector<std::wstring> args(argv + 1, argv + argc);
     LocalFree(argv);
+    if (args.size() == 1 && args[0] == L"--patch")
+        return run_patch();
     if (!args.empty())
         return run_cli(args);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);

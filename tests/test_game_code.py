@@ -35,6 +35,18 @@ class GameTests(unittest.TestCase):
             found = game.find(method, inside, instances, instance, patterns)
             self.assertNotIsInstance(found, str, f'{file} {method or patterns[0]}: {found}')
 
+    def test_overload_by_parameter_names(self):
+        # Texture2D has four constructors of four parameters: a count cannot pick one, names can
+        game = Game(GAME)
+        self.assertIsInstance(game.method('UnityEngine.Texture2D::.ctor(4)'), str)
+        named = game.method('UnityEngine.Texture2D::.ctor(width,height,textureFormat,mipChain)')
+        self.assertIsInstance(named, int)
+        self.assertNotEqual(named, game.method('UnityEngine.Texture2D::.ctor(width,height,textureFormat,mipChain,linear)'))
+        self.assertEqual(game.method('UnityEngine.Texture2D::Apply()'), game.method('UnityEngine.Texture2D::Apply(0)'))
+        self.assertIsInstance(game.method('UnityEngine.Texture2D::Apply(updateMipmaps)'), int)
+        self.assertIsInstance(game.method('UnityEngine.Texture2D::Apply(updateMipmaps,height)'), str)
+        self.assertIsInstance(game.method('UnityEngine.Texture2D::Apply(updateMipmaps,makeNoLongerReadable,x)'), str)
+
 
 if __name__ == '__main__':
     unittest.main()

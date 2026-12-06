@@ -16,7 +16,8 @@ several instances). MOVED: the bytes a hook moves out of the entry, marked by `|
 
 A GameSite: {method, inside, instances, instance, {patterns}}. method: "Namespace.Type::Method",
 nested types after `/` ("Game.ScenePartsMain/UIObjectGroup::GetUIObjectInfo"), `(N)` after it for
-the overload with N parameters (overloads without code, generic ones, do not count), looked up in
+the overload with N parameters, or `(a,b)` for the one whose parameters are named so (overloads
+without code, generic ones, do not count), looked up in
 global-metadata.dat and the module's Il2CppCodeGenModule tables; NULL: the site is found by its
 pattern in the whole code, which must match `instances` times (the site is match `instance`, by
 address). inside 0: the pattern is at the method's entry (16-byte aligned without a method);
@@ -72,6 +73,14 @@ class Game:
         start = self.section(2)[0] + index
         return self.meta[start:self.meta.index(0, start)].decode('utf8', 'replace')
 
+    def parameters(self, m, wanted):
+        """Whether method definition m takes `wanted` parameters: "N" (a count) or "a,b" (their names)."""
+        if wanted.isdigit():
+            return int(wanted) == m[9]
+        at, _ = self.section(10)
+        names = [self.string(struct.unpack_from('<I', self.meta, at + (m[3] + i) * 12)[0]) for i in range(m[9])]
+        return ','.join(names) == wanted
+
     def method(self, name):
         """Module offset of a method's code, or an error text."""
         type_path, _, method = name.partition('::')
@@ -83,12 +92,12 @@ class Game:
                      if self.string(self.types[n][0]) == part]
         if len(found) != 1:
             return f'{len(found)} types {type_path}'
-        method, _, parameters = method.partition('(')
-        parameters = int(parameters.rstrip(')')) if parameters else None
+        method, paren, parameters = method.partition('(')
+        parameters = parameters.rstrip(')')
         t = self.types[found[0]]
         at, _ = self.section(5)
         methods = [struct.unpack_from('<6I4H', self.meta, at + i * 32) for i in range(t[9], t[9] + t[16])]
-        methods = [m for m in methods if self.string(m[0]) == method and parameters in (None, m[9])]
+        methods = [m for m in methods if self.string(m[0]) == method and (not paren or self.parameters(m, parameters))]
         image = next(i for i, im in enumerate(self.images) if im[2] <= found[0] < im[2] + im[3])
         table, count = self.code_gen_module(image)
         codes = []

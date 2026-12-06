@@ -1,11 +1,12 @@
 /* Button prompt icons and the Live Info pad. The game draws every prompt from one 512x256 BC7 atlas in
  * one bundle, and the pad of the Live Info panel and the tutorial from a 512x512 one in another.
- * scripts/button_icons.py builds Xbox and keyboard copies of the icon bundle in <out>/button_icons,
- * scripts/controller_pad.py an Xbox copy of the pad bundle in <out>/controller_pad, each with every
- * set's texture data as it lands in guest memory (<set>.texture). The pad has no keyboard drawing:
- * keyboard players keep the DualShock 4.
+ * scripts/button_icons.py builds Xbox, Switch and keyboard copies of the icon bundle in
+ * <out>/button_icons, scripts/controller_pad.py Xbox and Switch copies of the pad bundle in
+ * <out>/controller_pad, each with every set's texture data as it lands in guest memory
+ * (<set>.texture). The pad has no keyboard drawing: keyboard players keep the DualShock 4.
  *
- * A fixed set (settings.ini button_icons=xbox or keyboard) mounts its bundles over the game's at start.
+ * A fixed set (settings.ini button_icons=xbox, switch or keyboard) mounts its bundles over the game's
+ * at start.
  * "auto" follows the device the player last used (runtime_pad.c reports it): on a change the mounts
  * follow, so a later load of a bundle gets that set, and a worker thread finds each atlas already
  * in guest memory by its known bytes, writes the new set over it through the backing view and tells
@@ -23,7 +24,7 @@
 #define TEXTURE_ALIGN 256        /* GCN texture base addresses are in 256-byte units */
 #define MAX_COPIES 8
 static const char *const prefixes[]={"/app0/","/archive/mount/point/"}; /* both paths the game may use */
-static const char *const set_names[BUTTON_ICONS_SETS]={"ps4","xbox","keyboard"};
+static const char *const set_names[BUTTON_ICONS_SETS]={"ps4","xbox","switch","keyboard"};
 
 typedef struct {
     const char *what, *bundle;
@@ -39,9 +40,9 @@ typedef struct {
 enum { ICONS, PAD, ATLASES };
 static Atlas atlases[ATLASES]={
     {.what="Button icons",.bundle="Media/StreamingAssets/aa/PS4/26f8caa7ece23b9c50dba3f9dd2af58f.bundle",
-     .bytes=TEXTURE_BYTES,.drawn={BUTTON_ICONS_PS4,BUTTON_ICONS_XBOX,BUTTON_ICONS_KEYBOARD}},
+     .bytes=TEXTURE_BYTES,.drawn={BUTTON_ICONS_PS4,BUTTON_ICONS_XBOX,BUTTON_ICONS_SWITCH,BUTTON_ICONS_KEYBOARD}},
     {.what="Xbox pad",.bundle="Media/StreamingAssets/aa/PS4/d9bc0bbf58d9e64cfb82c0837f3ab818.bundle",
-     .bytes=PAD_BYTES,.drawn={BUTTON_ICONS_PS4,BUTTON_ICONS_XBOX,BUTTON_ICONS_PS4}},
+     .bytes=PAD_BYTES,.drawn={BUTTON_ICONS_PS4,BUTTON_ICONS_XBOX,BUTTON_ICONS_SWITCH,BUTTON_ICONS_PS4}},
 };
 
 static int automatic;
@@ -224,7 +225,7 @@ void runtime_button_icons_input(int set) {
     pthread_mutex_unlock(&lock);
 }
 
-/* The pad set the game's pad atlas shows now (BUTTON_ICONS_PS4 or _XBOX). */
+/* The pad set the game's pad atlas shows now (BUTTON_ICONS_PS4, _XBOX or _SWITCH). */
 int runtime_button_icons_pad(void) {
     if (!__atomic_load_n(&automatic,__ATOMIC_ACQUIRE)) return fixed_pad;
     if (!atlases[PAD].enabled) return BUTTON_ICONS_PS4;

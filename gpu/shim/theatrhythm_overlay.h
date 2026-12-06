@@ -46,18 +46,18 @@ void NoteSplashFrame(bool picture);
 /// Whether anything is drawn this frame.
 bool Visible();
 
-/// Any thread: a short message in the lower right corner (a trophy, a saved screenshot).
+/// Any thread: a short message in the lower right corner (a saved screenshot, a runtime note).
 void ShowNotice(const std::string& text, int milliseconds = 3000);
+/// Any thread: an unlocked trophy's card, risen in at the lower right for a few seconds, one at a
+/// time: the icon (empty = none) and a "Trophy unlocked" heading in `language` (the game's code,
+/// "en", "ja"...) over `title` (empty = none).
+void ShowTrophy(const std::string& title, const std::string& language, TheatrhythmPng::Image icon);
 
 /// Present thread: draws into `view` (layout ColorAttachmentOptimal).
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent);
 
 /// A dialog is shown: the game's input is held neutral.
 bool CapturesInput();
-
-/// Any thread: the Display Settings panel (also F10). It saves settings.ini when it closes.
-void OpenDisplaySettings();
-bool DisplaySettingsOpen();
 
 /// Any thread: F4 was pressed since the last call (the game's "Exit the game?" window).
 bool TakeExitRequest();

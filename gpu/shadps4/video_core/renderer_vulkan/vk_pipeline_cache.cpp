@@ -722,7 +722,7 @@ void PipelineCache::PublishGraphics(bool wait) {
         graphics_misses.erase(key);
         build->pipeline->PublishStages(build->live_infos);
         const auto hash = std::hash<GraphicsPipelineKey>{}(key);
-        if (NewPipelineKey(fmt::format("g_{:#018x}", hash))) {
+        if (NewPipelineKey(GraphicsKeyName(hash))) {
             RegisterPipelineData(key, hash, build->data);
         }
         graphics_pipelines.emplace(key, std::move(build->pipeline));
@@ -854,8 +854,12 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         // theatrhythm: the draw is skipped while its pipeline builds, for at most
         // async_shaders_skip_frames GPU frames; then the GPU thread waits for the build, or builds
         // it here when none could be queued or the async one failed.
+        // A pipeline whose key is in the disk store is built here at once instead: the driver's
+        // cache makes that quick, and a skipped fade or HUD draw shows as a flash.
+        const bool saved = SavedPipelineKey(sel.graphics_key);
         const u8 failures = graphics_misses[sel.graphics_key].failures;
-        if (failures == 0 && !pending_graphics.contains(sel.graphics_key) && compiler->HasCapacity()) {
+        if (!saved && failures == 0 && !pending_graphics.contains(sel.graphics_key) &&
+            compiler->HasCapacity()) {
             PhaseTimer capture{g_theatrhythm_snapshot_ns};
             auto build = std::make_shared<AsyncGraphicsCompilation>();
             build->selection = sel;
@@ -886,7 +890,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             }
         }
         if (failures == 2 ||
-            (failures == 0 && !SkipBudgetSpent(graphics_misses[sel.graphics_key].since))) {
+            (!saved && failures == 0 && !SkipBudgetSpent(graphics_misses[sel.graphics_key].since))) {
             ++g_theatrhythm_pending_draws;
             miss_reason = failures == 2 ? "pipeline failed" : "pipeline compiling";
             return nullptr;
@@ -940,7 +944,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             graphics_misses.erase(sel.graphics_key);
         }
 
-        if (NewPipelineKey(fmt::format("g_{:#018x}", pipeline_hash))) {
+        if (NewPipelineKey(GraphicsKeyName(pipeline_hash))) {
             RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         }
         ++num_new_pipelines;

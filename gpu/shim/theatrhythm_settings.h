@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // User settings, read once at start from settings.ini (THEATRHYTHM_CONFIG overrides the path) and then
-// from environment variables, which win. One "key=value" per line, '#' starts a comment.
+// from environment variables, which win. One "key=value" per line, '#' starts a comment. A "[cheats]"
+// line starts the cheats (unlock_songs, skip_opening), up to the next "[...]" line. A cheat's line
+// outside that section is still read (skip_opening was a plain key before), but the section's wins.
 #pragma once
 
 #include <atomic>
@@ -10,6 +12,10 @@
 #include <vector>
 
 #include "theatrhythm_graphics.h"
+
+/// 1 while the game confirms with Circle (menu_confirm_swap, or a Nintendo pad with
+/// switch_confirm_swap; src/runtime_confirm_layout.c): the shim's dialogs take the same buttons.
+extern "C" int runtime_confirm_layout_swapped(void);
 
 namespace TheatrhythmSettings {
 
@@ -30,8 +36,10 @@ inline int ParseAudioChannels(std::string_view value) {
 inline constexpr int MasterVolumeMin = 0, MasterVolumeMax = 200, MasterVolumeDefault = 100;
 /// Button icon set the game's prompts show (key button_icons): the device last used (auto), the
 /// game's own PS4 icons, or a sheet from assets/button_icons (src/runtime_button_icons.c).
-enum ButtonIcons : int { ButtonIconsAuto = 0, ButtonIconsPs4, ButtonIconsXbox, ButtonIconsKeyboard, ButtonIconsCount };
-inline constexpr std::string_view ButtonIconKeys[ButtonIconsCount] = {"auto", "ps4", "xbox", "keyboard"};
+enum ButtonIcons : int {
+    ButtonIconsAuto = 0, ButtonIconsPs4, ButtonIconsXbox, ButtonIconsSwitch, ButtonIconsKeyboard, ButtonIconsCount
+};
+inline constexpr std::string_view ButtonIconKeys[ButtonIconsCount] = {"auto", "ps4", "xbox", "switch", "keyboard"};
 /// Size the game renders at (key render_resolution): the PS4's 1080p, or the PS4 Pro's 2160p
 /// (PS4 Pro mode and a 3840x2160 video out, probe.c mount_boot_config_4k).
 enum RenderResolution : int { Render1080p = 0, Render4k, RenderResolutionCount };
@@ -60,8 +68,8 @@ struct Values {
     std::atomic<bool> async_shaders{true};
     /// GPU frames a draw may be skipped while its shader or pipeline compiles asynchronously; then
     /// the GPU thread waits for it. 0 always waits; -1 is the earlier behaviour: skipped until the
-    /// compile finishes, one permutation per program at a time, failed builds not retried
-    /// (key async_shaders_skip_frames).
+    /// compile finishes, one permutation per program at a time, failed builds not retried. Pipelines
+    /// saved by an earlier run are always waited for (key async_shaders_skip_frames).
     std::atomic<int> async_shaders_skip_frames{1};
     std::atomic<int> frames_queued{1};
     /// TheatrhythmGraphics::Anisotropies; the samplers read it once.
@@ -75,9 +83,24 @@ struct Values {
     std::string pad_map, key_map;
     /// Dialog confirmation button: 0 Cross confirms, Circle cancels; 1 the other way round.
     std::atomic<int> menu_confirm_swap{0};
-    /// Start at the title screen: the start-up logos and the opening movie are skipped (src/runtime_skip_opening.c);
-    /// read once, before the game starts.
+    /// A Nintendo pad confirms with A and goes back with B while it is the device last used
+    /// (runtime_confirm_layout_swapped). On by default; the Options > Cheats page changes it while the
+    /// game runs, and saves it as a plain key (not in [cheats]).
+    std::atomic<bool> switch_confirm_swap{true};
+    /// The numpad's 7 9 1 3 are the right stick's diagonals (8 4 6 2 its directions either way;
+    /// src/runtime_pad.c). On by default; read once, before the game starts.
+    bool numpad_diagonals = true;
+    /// Cheats (the [cheats] section, set on the game's Options > Cheats page). A cheat is put in place
+    /// before the game starts, from its startup value; the other value is what the page saves for
+    /// the next start.
+    /// skip_opening: start at the title screen, the start-up logos and the opening movie are skipped
+    /// (src/runtime_skip_opening.c).
     bool skip_opening = false;
+    std::atomic<bool> next_skip_opening{false};
+    /// unlock_songs: Music Stages and the Music Player list every song, whatever the save has
+    /// unlocked; the save's own unlocks are not changed (src/runtime_unlock_songs.c).
+    bool startup_unlock_songs = false;
+    std::atomic<bool> unlock_songs{false};
     /// Master volume of the game's audio in percent, 0 to 200: above 100 boosts the mix behind a
     /// soft limiter (src/runtime_audio.c).
     std::atomic<int> master_volume{MasterVolumeDefault};
@@ -98,9 +121,14 @@ Values& Get();
 void Load();
 
 /// Writes the display keys (display_mode, monitor, window, vsync, tearing, fps_limit, frames_queued,
-/// anisotropy, render_resolution) into Path() in place: their lines are replaced, missing ones
-/// appended, the rest kept (from the default file until Path() exists).
+/// anisotropy, render_resolution) and the cheats into Path() in place: their lines are replaced
+/// (a cheat's older line outside [cheats] too, so the file never says two things), missing display
+/// keys go before the first section, cheats missing from [cheats] into it (added at the end when
+/// the file has none), the rest is kept (from the default file until Path() exists).
 void SaveDisplay();
+
+/// The same write, for the Options > Cheats page.
+void SaveCheats();
 
 /// SaveDisplay() when a display key differs from what Path() holds: called as the game closes, so
 /// a change made on a page that was still open is not lost.

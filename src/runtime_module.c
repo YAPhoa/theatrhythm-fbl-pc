@@ -56,37 +56,6 @@ void runtime_guest_backtrace(char *out, size_t size, int max) {
     }
 }
 
-/* SHA-1 (FIPS 180-1), only for symbol NIDs. */
-static uint32_t rol(uint32_t v, int n) { return v<<n | v>>(32-n); }
-static void sha1_block(uint32_t h[5], const unsigned char *b) {
-    uint32_t w[80];
-    for (int i=0;i<16;++i) w[i]=(uint32_t)b[i*4]<<24 | (uint32_t)b[i*4+1]<<16 | (uint32_t)b[i*4+2]<<8 | b[i*4+3];
-    for (int i=16;i<80;++i) w[i]=rol(w[i-3]^w[i-8]^w[i-14]^w[i-16],1);
-    uint32_t a=h[0], c=h[2], d=h[3], e=h[4], bb=h[1];
-    for (int i=0;i<80;++i) {
-        uint32_t f, k;
-        if (i<20) { f=(bb&c)|(~bb&d); k=0x5a827999; }
-        else if (i<40) { f=bb^c^d; k=0x6ed9eba1; }
-        else if (i<60) { f=(bb&c)|(bb&d)|(c&d); k=0x8f1bbcdc; }
-        else { f=bb^c^d; k=0xca62c1d6; }
-        uint32_t t=rol(a,5)+f+e+k+w[i];
-        e=d; d=c; c=rol(bb,30); bb=a; a=t;
-    }
-    h[0]+=a; h[1]+=bb; h[2]+=c; h[3]+=d; h[4]+=e;
-}
-static void sha1(const unsigned char *data, size_t size, unsigned char out[20]) {
-    uint32_t h[5]={0x67452301,0xefcdab89,0x98badcfe,0x10325476,0xc3d2e1f0};
-    unsigned char block[64];
-    size_t i=0;
-    for (; size-i>=64; i+=64) sha1_block(h,data+i);
-    size_t rest=size-i;
-    memset(block,0,64); memcpy(block,data+i,rest); block[rest]=0x80;
-    if (rest>=56) { sha1_block(h,block); memset(block,0,64); }
-    uint64_t bits=(uint64_t)size*8;
-    for (int j=0;j<8;++j) block[63-j]=(unsigned char)(bits>>(j*8));
-    sha1_block(h,block);
-    for (int j=0;j<5;++j) { out[j*4]=(unsigned char)(h[j]>>24); out[j*4+1]=(unsigned char)(h[j]>>16); out[j*4+2]=(unsigned char)(h[j]>>8); out[j*4+3]=(unsigned char)h[j]; }
-}
 /* A symbol name's NID: the first 8 bytes of SHA-1(name + salt) as a little-endian number, in
  * the PS4's base64 alphabet (shadPS4 module.cpp, StringToNid). 0 when the name is too long. */
 static int name_to_nid(const char *name, char nid[12]) {
@@ -96,7 +65,7 @@ static int name_to_nid(const char *name, char nid[12]) {
     size_t n=strlen(name);
     if (n>512) return 0;
     memcpy(input,name,n); memcpy(input+n,salt,16);
-    sha1(input,n+16,hash);
+    runtime_sha1(input,n+16,hash);
     uint64_t digest=0;
     for (int i=7;i>=0;--i) digest=digest<<8 | hash[i];
     for (int i=0;i<10;++i) nid[i]=codes[(digest>>(58-i*6))&0x3f];
@@ -111,6 +80,15 @@ static const char *base_name(const char *path) {
 static int64_t find(const char *file) {
     for (uint64_t i=0;i<module_count;++i) if (!strcmp(modules[i].name,file)) return (int64_t)i;
     return -1;
+}
+/* The export `name` of a linked module (its NID, any of its libraries), or NULL. */
+void *runtime_module_export(const char *file, const char *name) {
+    const int64_t i=image && file && name ? find(file) : -1;
+    char nid[12];
+    if (i<0 || !name_to_nid(name,nid)) return NULL;
+    for (uint64_t x=0;x<modules[i].export_count;++x)
+        if (!strcmp(modules[i].exports[x].nid,nid)) return image+modules[i].exports[x].address;
+    return NULL;
 }
 int32_t runtime_module_start(const char *file, uint64_t args, const void *argp, int32_t *result) {
     int64_t i=find(file);

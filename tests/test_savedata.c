@@ -1,6 +1,7 @@
 /* Save data: when a save was last written (the load list's focus and the menu's last autosave). */
 #undef NDEBUG /* the checks are asserts; release builds define NDEBUG */
-#include "../src/runtime_savedata.c"
+#include "../src/runtime_savedata.c" /* first: its _GNU_SOURCE must come before any system header */
+#include "../src/runtime_host.c"
 #include <assert.h>
 #include <utime.h>
 
@@ -8,6 +9,7 @@ static char user_dir[256];
 const char *runtime_file_user_dir(void) { return user_dir; }
 int runtime_file_mount(const char *guest, const char *host) { (void)guest; (void)host; return 0; }
 void runtime_file_unmount(const char *point) { (void)point; }
+void runtime_tffscores_save_written(const char *host) { (void)host; }
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *nid) { (void)table; (void)count; (void)nid; return 0; }
 
 static void touch(const char *path, time_t when) {
@@ -63,7 +65,7 @@ int main(void) {
 
     /* An empty save directory without any files or param.bin returns 0 even if directory mtime > 0. */
     snprintf(path,sizeof(path),"%s/SAVEEMPTY",base);
-    assert(!make_dirs(path));
+    assert(!runtime_make_dirs(path));
     assert(!touch_dir(path,3000));
     assert(runtime_savedata_mtime(1,"SAVEEMPTY")==0);
 
@@ -94,6 +96,25 @@ int main(void) {
     struct stat st; assert(!stat(path,&st));
     CheckBackup missing={.user=1,.dir=&autosave};
     assert(save_check_backup(&missing)==ERR_NOT_FOUND);
+
+    /* A new backup replaces the old one whole; a copy that fails (no metadata folder) keeps the
+     * old one, and a backup a crash left set aside mid-swap is found again. */
+    char side[720], meta_dir[700], keep[720];
+    snprintf(path,sizeof(path),"%s/SAVE0001/later.bin",base); touch(path,1800);
+    assert(save_backup(&request)==0);
+    snprintf(side,sizeof(side),"%s/.SAVE0001.sce_backup.new",base); assert(stat(side,&st));
+    snprintf(side,sizeof(side),"%s/.SAVE0001.sce_backup.old",base); assert(stat(side,&st));
+    snprintf(path,sizeof(path),"%s/SAVE0001.sce_backup/data/later.bin",base); assert(!stat(path,&st));
+    snprintf(meta_dir,sizeof(meta_dir),"%s/SAVE0001.sce_sys",base);
+    snprintf(keep,sizeof(keep),"%s/SAVE0001.sce_sys.keep",base);
+    assert(!rename(meta_dir,keep));
+    assert(save_backup(&request)==ERR_INTERNAL);
+    assert(!rename(keep,meta_dir));
+    assert(save_check_backup(&check)==0 && !strcmp(checked.title,"Chapter 1"));
+    snprintf(path,sizeof(path),"%s/SAVE0001.sce_backup",base);
+    assert(!rename(path,side));
+    assert(save_check_backup(&check)==0 && !stat(path,&st) && stat(side,&st));
+    assert(save_event(NULL,&event)==0 && event.type==2 && save_event(NULL,&event)==ERR_NOT_FOUND);
 
     /* A mounted save: busy for backups; its blocks, params and icon; unmounting with a backup. */
     Mount2 m2={.user=1,.dir=&manual,.blocks=100,.mode=0};

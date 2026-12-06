@@ -54,7 +54,11 @@ enum : std::uint64_t {
     RenderStateMemo = 1ull << 44,
     TextureSetMemo = 1ull << 45,
     PipelinedIndirectDraws = 1ull << 46,
+    /// Saved pipelines build at once instead of async (vk_pipeline_cache.cpp, SavedPipelineKey).
+    SavedPipelinesNow = 1ull << 47,
     OrderedGuestWrites = 1ull << 49,
+    /// sceGnmSubmitAndFlipCommandBuffers returns once the submission is decoded (gnmdriver.cpp).
+    FlipDecodeWait = 1ull << 53,
     UpdateImageFastPath = 1u << 30,
     // On by default (bit set: off): history of a thin feature this jitter phase missed is kept
     // when nothing moves. Static-camera flicker of railings/window bars p99.9 -45% (2026-10-03).

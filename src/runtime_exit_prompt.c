@@ -3,26 +3,22 @@
  * when WindowManager.IsOpenableSystemWindow() allows. During a song it first pauses the song as the
  * PS4's system menu does (MusicStageMainLoop.callSystemPause: no pause menu, which would take the
  * keys under the window) and opens the window once the song stands; No lets the song go on the same
- * way, after the 3-2-1 its Resume Song shows (MusicStageMainLoop::resume with countdown). The window is the Language page's "Restore default settings?"
- * (ConfigLanguageMenuEditPartsMain::openResetSettingWindow: one CommonOnlyText window with No and
- * Yes, No focused), called with the lifecycle object instead of the page; the page is only its
- * reaction callback's target. The Display page's translation hook shows this text in it
- * (runtime_exit_prompt_translation), and the callback, onExecuteResetSettingWindow, is answered here
- * for that target: Yes (ReactionType Submit) ends the game as closing its window does, once no save
- * is mounted or being written (runtime_savedata_busy, at most 10 s). Every site is found by name and
- * checked by its bytes (runtime_game_code.c); a game version without them has no prompt, and F4
- * says so. */
+ * way, after the 3-2-1 its Resume Song shows (MusicStageMainLoop::resume with countdown). The window
+ * is the Language page's "Restore default settings?" (ConfigLanguageMenuEditPartsMain::
+ * openResetSettingWindow: one CommonOnlyText window with No and Yes, No focused), called with the
+ * lifecycle object instead of the page; the page is only its reaction callback's target. The
+ * Display page's translation hook shows this text in it (runtime_exit_prompt_translation), and the
+ * callback, onExecuteResetSettingWindow, is answered here for that target: Yes (ReactionType Submit)
+ * ends the game as closing its window does, once no save is mounted or being written
+ * (runtime_savedata_busy, at most 10 s). Every site is found by name and checked by its bytes
+ * (runtime_game_code.c); a game version without them has no prompt, and F4 says so. Escape and a
+ * pad's View ask too on the main menu, and Escape pauses songs (runtime_pad.c). */
 #include "runtime.h"
 #include "gpu/theatrhythm_gpu.h"
 #include <stdio.h>
 #include <string.h>
 
-/* The registers a hook sees (the stub's frame): the six argument registers, and what the game
- * function returns when the hook returns 1. */
-typedef struct { uint64_t rdi, rsi, rdx, rcx, r8, r9, rax, rdx_out; } HookRegs;
-typedef int (ABI *HookFn)(HookRegs *regs);
-
-enum { H_LIFECYCLE, H_WINDOW, H_STAGE, H_REACTION, H_RESUME, C_OPEN, C_OPENABLE, C_SYSTEM_PAUSE, SITES };
+enum { H_LIFECYCLE, H_WINDOW, H_STAGE, H_REACTION, H_RESUME, H_MENU_FOCUS, H_MENU_UPDATE, C_OPEN, C_OPENABLE, C_SYSTEM_PAUSE, SITES };
 static const GameSite sites[SITES]={
     {"Gummi.Device.PS4.ProcessLifecyclePS4::Update", 0, 0, 0,
      {"55 48 89 e5 41 56 53 | 48 8b 0d ?? ?? ?? ?? 8a 5f 38 49 89 fe 48 85 c9 75 1f"}},
@@ -40,6 +36,10 @@ static const GameSite sites[SITES]={
     /* resume(this, ?, countdown): the synchronous one; the end of a system pause passes countdown false */
     {"Game.Scene.MusicStage.MusicStageMainLoop::resume(2)", 0, 0, 0,
      {"55 48 89 e5 41 57 41 56 53 50 | 80 3d ?? ?? ?? ?? 00 41 89 d6 49 89 ff 75 13"}},
+    {"Game.Scene.MainMenu.MainMenuButtonPartsMain::OnSwitchFocus", 0, 0, 0,
+     {"55 48 89 e5 41 57 41 56 | 41 54 53 80 3d ?? ?? ?? ?? 00 49 89 f7 49 89 fe"}},
+    {"Game.Scene.MainMenu.MainMenuMain::OnUpdate", 0, 0, 0,
+     {"55 48 89 e5 41 57 41 56 | 41 54 53 48 83 ec 10 80 3d ?? ?? ?? ?? 00 48 8b 9f c0 00 00 00"}},
     {"Game.Scene.Config.ConfigLanguageMenuEditPartsMain::openResetSettingWindow", 0, 0, 0,
      {"55 48 89 e5 41 57 41 56 41 55 41 54 53 50 80 3d ?? ?? ?? ?? 00 49 89 fd"}},
     {"Game.WindowManager::IsOpenableSystemWindow", 0, 0, 0,
@@ -58,10 +58,14 @@ static void *paused_stage;    /* the one the prompt paused */
 static void *counting_stage;  /* the one whose next resume counts 3-2-1 */
 static volatile int asking;   /* that window is open */
 static int ending;            /* Yes chosen: the game ends once no save is busy */
+static void *menu;            /* the main menu scene (MainMenuMain) updating last */
+static volatile int menu_shown; /* its button row has had the cursor: past the title screen */
+static volatile int escape_asked; /* Escape on the main menu (runtime_pad.c, the pad's thread) */
 /* Frames (lifecycle updates), the last one a game window or a music stage updated in, the one the
  * song was paused in for the prompt (0: none), the one the window opened in and the one Yes was
  * chosen in. */
 static unsigned frame, window_frame, stage_frame, paused_song_frame, open_frame, yes_frame;
+static unsigned menu_frame;   /* the last frame the main menu scene updated in */
 /* the song stands; 10 s at 60 fps; no window update for half a second: the prompt's window is gone */
 enum { PAUSE_FRAMES=6, SAVE_WAIT_FRAMES=600, GONE_FRAMES=30 };
 
@@ -144,7 +148,10 @@ static ABI int lifecycle_update(HookRegs *r) {
         puts("Exit prompt: its window closed without an answer");
         end_song_pause();
     }
-    if (!theatrhythm_gpu_take_exit_request() || asking) return 0;
+    const int f4=theatrhythm_gpu_take_exit_request(), escape=escape_asked;
+    escape_asked=0;
+    if ((!f4 && !escape) || asking) return 0;
+    if (escape && !f4) puts("Exit prompt: Escape or a pad's View on the main menu");
     if (frame-stage_frame<=2 && stage && frame-window_frame>2) { /* a song plays: pause it first */
         puts("Exit prompt: pausing the song first");
         paused_stage=stage;
@@ -175,6 +182,29 @@ static ABI int reaction(HookRegs *r) {
     return 1;
 }
 
+/* MainMenuButtonPartsMain::OnSwitchFocus(this, button, first): the main menu's row of buttons gets
+ * the cursor (on each move, after the title screen, back from a screen). MainMenuMain::OnUpdate(this):
+ * the main menu scene updates, as it also does on the title screen and under its windows (not under
+ * the screens opened from it); a new scene starts at its title screen again. */
+static ABI int menu_focus(HookRegs *r) { (void)r; menu_shown=1; return 0; }
+static ABI int menu_update(HookRegs *r) {
+    if ((void *)r->rdi!=menu) { menu=(void *)r->rdi; menu_shown=0; }
+    menu_frame=frame;
+    return 0;
+}
+
+int runtime_exit_prompt_escape_ready(void) {
+    return menu_shown && frame-menu_frame<=2 && frame-window_frame>2 &&
+           !asking && !ending && !paused_song_frame;
+}
+void runtime_exit_prompt_escape(void) { escape_asked=1; }
+/* A song plays (its stage updated this frame or the last two) with no game window over it and no
+ * prompt of ours. */
+int runtime_exit_prompt_song_ready(void) {
+    return stage && frame-stage_frame<=2 && frame-window_frame>2 &&
+           !asking && !ending && !paused_song_frame && !paused_stage;
+}
+
 int runtime_exit_prompt_open(void) { return asking; }
 
 /* The window's text: "Restore default settings? / Language settings will not be changed." in every
@@ -183,59 +213,21 @@ const char *runtime_exit_prompt_translation(const char *term) {
     return asking && !strcmp(term,"Scene/Config/Default/001") ? "Exit the game?" : NULL;
 }
 
-static unsigned char *emit(unsigned char *p, const void *bytes, size_t size) { memcpy(p,bytes,size); return p+size; }
-/* mov [rsp+disp], reg (store) or mov reg, [rsp+disp] (load); reg in x86 numbering. */
-static unsigned char *rsp_slot(unsigned char *p, int store, int reg, uint8_t disp) {
-    const unsigned char bytes[]={(unsigned char)(0x48|(reg>=8 ? 4 : 0)),store ? 0x89 : 0x8b,(unsigned char)(0x44|(reg&7)<<3),0x24,disp};
-    return emit(p,bytes,sizeof bytes);
-}
-#define STUB_SIZE 144 /* the most emit_stub writes (16 moved bytes at most) */
-/* The stub for `fn` at `p`, as the Display page's: the argument registers saved in a HookRegs on
- * the stack (the call 16-byte aligned: rsp is 8 mod 16 at the entry), fn called, then its result
- * returned, or the registers restored, the moved prologue run and the function entered after it. */
-static unsigned char *emit_stub(unsigned char *p, HookFn fn, unsigned char *function, unsigned moved) {
-    static const int args[6]={7,6,2,1,8,9}; /* rdi rsi rdx rcx r8 r9 */
-    const int32_t frame=72;
-    p=emit(p,(const unsigned char[]){0x48,0x81,0xec},3); p=emit(p,&frame,4); /* sub rsp,frame */
-    for (int i=0;i<6;++i) p=rsp_slot(p,1,args[i],(uint8_t)(8*i));
-    p=emit(p,(const unsigned char[]){0x48,0x89,0xe7},3);                       /* mov rdi,rsp */
-    const uint64_t call=(uint64_t)(uintptr_t)fn;
-    p=emit(p,(const unsigned char[]){0x48,0xb8},2); p=emit(p,&call,8);        /* mov rax,fn */
-    p=emit(p,(const unsigned char[]){0xff,0xd0,0x85,0xc0},4);                 /* call rax; test eax,eax */
-    unsigned char *jnz=p; p=emit(p,(const unsigned char[]){0x75,0},2);        /* jnz ret */
-    for (int i=0;i<6;++i) p=rsp_slot(p,0,args[i],(uint8_t)(8*i));
-    p=emit(p,(const unsigned char[]){0x48,0x81,0xc4},3); p=emit(p,&frame,4); /* add rsp,frame */
-    p=emit(p,function,moved);                                                  /* the moved bytes */
-    const uint64_t back=(uint64_t)(uintptr_t)(function+moved);
-    p=emit(p,(const unsigned char[]){0xff,0x25,0,0,0,0},6); p=emit(p,&back,8); /* jmp [rip]: back */
-    jnz[1]=(unsigned char)(p-(jnz+2));
-    p=rsp_slot(p,0,0,48); p=rsp_slot(p,0,2,56);                               /* rax, rdx = results */
-    p=emit(p,(const unsigned char[]){0x48,0x81,0xc4},3); p=emit(p,&frame,4); /* add rsp,frame */
-    return emit(p,(const unsigned char[]){0xc3},1);                           /* ret */
-}
-
 int runtime_exit_prompt_install(unsigned char *image, uint64_t module_base, unsigned char *stubs, size_t size, int display_page) {
     module=image+module_base;
     if (!display_page) { puts("Exit prompt: off (needs the Display page's translation hook)"); return -1; }
-    if (runtime_game_code_find(sites,SITES,code_at,"Exit prompt") || size<5*STUB_SIZE) {
+    if (runtime_game_code_find(sites,SITES,code_at,"Exit prompt")) {
         puts("Exit prompt: off, F4 does nothing in this game version");
         return -1;
     }
-    static const struct { int site; HookFn fn; } hooks[]={
-        {H_LIFECYCLE,lifecycle_update},{H_WINDOW,window_update},{H_STAGE,stage_update},{H_REACTION,reaction},
-        {H_RESUME,stage_resume}};
+    static const GameHook hooks[]={
+        {H_LIFECYCLE,lifecycle_update,0},{H_WINDOW,window_update,0},{H_STAGE,stage_update,0},{H_REACTION,reaction,0},
+        {H_RESUME,stage_resume,0},{H_MENU_FOCUS,menu_focus,0},{H_MENU_UPDATE,menu_update,0}};
     unsigned char *p=stubs;
-    for (size_t i=0;i<sizeof(hooks)/sizeof(*hooks);++i) {
-        unsigned char *function=CODE(hooks[i].site);
-        const unsigned moved=code_at[hooks[i].site].moved;
-        const int64_t rel=(int64_t)(p-(function+5));
-        if (moved<5 || moved>16 || rel!=(int32_t)rel) { puts("Exit prompt: off (hook out of reach, runner bug)"); return -1; }
-        unsigned char *stub=p;
-        p=emit_stub(p,hooks[i].fn,function,moved);
-        const int32_t rel32=(int32_t)(stub-(function+5));
-        function[0]=0xe9; memcpy(function+1,&rel32,4);
-        memset(function+5,0x90,moved-5u); /* never run: the stub jumps past them */
+    if (runtime_hooks_install_sites(module,code_at,hooks,sizeof(hooks)/sizeof(*hooks),&p,stubs+size)) {
+        puts("Exit prompt: off (no room for the hook stubs, runner bug)");
+        return -1;
     }
-    puts("Exit prompt: F4 asks \"Exit the game?\" in the game's own window");
+    puts("Exit prompt: F4, and Escape on the main menu, ask \"Exit the game?\" in the game's own window; Escape pauses songs");
     return 0;
 }

@@ -1,4 +1,4 @@
-/* Straight to the title screen (settings.ini skip_opening): no start-up logos, no opening movie.
+/* Straight to the title screen (the cheat skip_opening: settings.ini [cheats], Options > Cheats): no start-up logos, no opening movie.
  *
  * Logos: StartUpLogoMain plays a timeline (Final Fantasy 35th anniversary, Square Enix, indieszero).
  * Its markers reach OnTimelineEvent: 0/1 open and close a logo's skip window (+0xb4; OnUpdate jumps
@@ -50,57 +50,43 @@ static const GameSite logo_sites[LOGO_SITES]={
 
 static unsigned char skipped;   /* set by the opening stub (guest code) at the first Opening scene */
 
-static unsigned char *emit(unsigned char *p, const void *bytes, size_t size) { memcpy(p,bytes,size); return p+size; }
-
-/* jmp rel32 from `site` to `stub`; the rest of the moved bytes become nops (the stub jumps past them). */
-static void hook(unsigned char *site, unsigned moved, unsigned char *stub) {
-    const int32_t jump=(int32_t)(stub-(site+5));
-    site[0]=0xe9; memcpy(site+1,&jump,4);
-    memset(site+5,0x90,moved-5);
-}
 
 static unsigned char *opening_stub(unsigned char *module, const GameCode *at, unsigned char *p) {
     unsigned char *site=module+at[OPENING_ON_READY].offset;
     const unsigned moved=at[OPENING_ON_READY].moved;
     const uint64_t flag=(uint64_t)(uintptr_t)&skipped,
-                   end_movie=(uint64_t)(uintptr_t)(module+at[OPENING_END_MOVIE].offset),
-                   back=(uint64_t)(uintptr_t)(site+moved);
+                   end_movie=(uint64_t)(uintptr_t)(module+at[OPENING_END_MOVIE].offset);
     unsigned char *stub=p;
-    p=emit(p,(const unsigned char[]){0x48,0xb8},2); p=emit(p,&flag,8);          /* mov rax,&skipped */
-    p=emit(p,(const unsigned char[]){0x80,0x38,0x00, 0x75,15},5);               /* cmp byte [rax],0; jne play */
-    p=emit(p,(const unsigned char[]){0xc6,0x00,0x01},3);                        /* mov byte [rax],1 */
-    p=emit(p,(const unsigned char[]){0x48,0xb8},2); p=emit(p,&end_movie,8);     /* mov rax,endMovie */
-    p=emit(p,(const unsigned char[]){0xff,0xe0},2);                             /* jmp rax: endMovie(this) returns for OnReady */
-    p=emit(p,site,moved);                                                       /* play: the moved instructions */
-    p=emit(p,(const unsigned char[]){0xff,0x25,0,0,0,0},6); p=emit(p,&back,8);  /* jmp [rip]: into OnReady */
-    hook(site,moved,stub);
+    p=code_emit(p,(const unsigned char[]){0x48,0xb8},2); p=code_emit(p,&flag,8);          /* mov rax,&skipped */
+    p=code_emit(p,(const unsigned char[]){0x80,0x38,0x00, 0x75,15},5);               /* cmp byte [rax],0; jne play */
+    p=code_emit(p,(const unsigned char[]){0xc6,0x00,0x01},3);                        /* mov byte [rax],1 */
+    p=code_emit(p,(const unsigned char[]){0x48,0xb8},2); p=code_emit(p,&end_movie,8);     /* mov rax,endMovie */
+    p=code_emit(p,(const unsigned char[]){0xff,0xe0},2);                             /* jmp rax: endMovie(this) returns for OnReady */
+    p=code_resume(p,site,moved);                                                     /* play: into OnReady */
+    code_redirect(site,stub,moved);
     return p;
 }
 
 static unsigned char *logo_stubs(unsigned char *module, const GameCode *at, unsigned char *p) {
     unsigned char *update=module+at[LOGO_ON_UPDATE].offset, *event=module+at[LOGO_EVENT].offset;
     const unsigned update_moved=at[LOGO_ON_UPDATE].moved, event_moved=at[LOGO_EVENT].moved;
-    const uint64_t to_end=(uint64_t)(uintptr_t)(module+at[LOGO_TO_END].offset),
-                   update_back=(uint64_t)(uintptr_t)(update+update_moved),
-                   event_back=(uint64_t)(uintptr_t)(event+event_moved);
+    const uint64_t to_end=(uint64_t)(uintptr_t)(module+at[LOGO_TO_END].offset);
     unsigned char *stub=p;
-    p=emit(p,(const unsigned char[]){0x80,0xbf,0xb5,0,0,0,0x00, 0x75,32},9);    /* cmp byte [rdi+0xb5],0; jne update */
-    p=emit(p,(const unsigned char[]){0xc6,0x87,0xb5,0,0,0,0x01},7);             /* mov byte [rdi+0xb5],1: skipped */
-    p=emit(p,(const unsigned char[]){0x55, 0x48,0x89,0xe5, 0x41,0x57, 0x41,0x56, 0x53, 0x50},10); /* OnTimelineEvent's frame */
-    p=emit(p,(const unsigned char[]){0x49,0x89,0xfe},3);                        /* mov r14,rdi: this */
-    p=emit(p,(const unsigned char[]){0x48,0xb8},2); p=emit(p,&to_end,8);        /* mov rax,marker 5's code */
-    p=emit(p,(const unsigned char[]){0xff,0xe0},2);                             /* jmp rax: its epilogue returns for OnUpdate */
-    p=emit(p,update,update_moved);                                              /* update: the moved instructions */
-    p=emit(p,(const unsigned char[]){0xff,0x25,0,0,0,0},6); p=emit(p,&update_back,8); /* jmp [rip]: into OnUpdate */
-    hook(update,update_moved,stub);
+    p=code_emit(p,(const unsigned char[]){0x80,0xbf,0xb5,0,0,0,0x00, 0x75,32},9);    /* cmp byte [rdi+0xb5],0; jne update */
+    p=code_emit(p,(const unsigned char[]){0xc6,0x87,0xb5,0,0,0,0x01},7);             /* mov byte [rdi+0xb5],1: skipped */
+    p=code_emit(p,(const unsigned char[]){0x55, 0x48,0x89,0xe5, 0x41,0x57, 0x41,0x56, 0x53, 0x50},10); /* OnTimelineEvent's frame */
+    p=code_emit(p,(const unsigned char[]){0x49,0x89,0xfe},3);                        /* mov r14,rdi: this */
+    p=code_emit(p,(const unsigned char[]){0x48,0xb8},2); p=code_emit(p,&to_end,8);        /* mov rax,marker 5's code */
+    p=code_emit(p,(const unsigned char[]){0xff,0xe0},2);                             /* jmp rax: its epilogue returns for OnUpdate */
+    p=code_resume(p,update,update_moved);                                            /* update: into OnUpdate */
+    code_redirect(update,stub,update_moved);
     stub=p;
-    p=emit(p,(const unsigned char[]){0x80,0xbf,0xb5,0,0,0,0x00, 0x74,15},9);    /* cmp byte [rdi+0xb5],0; je event */
-    p=emit(p,(const unsigned char[]){0x48,0x85,0xf6, 0x74,10},5);               /* test rsi,rsi; je event */
-    p=emit(p,(const unsigned char[]){0x83,0x7e,0x14,0x03, 0x75,4},6);           /* cmp dword [rsi+0x14],3; jne event */
-    p=emit(p,(const unsigned char[]){0x48,0x89,0xf0, 0xc3},4);                  /* mov rax,rsi; ret: the sound is dropped */
-    p=emit(p,event,event_moved);                                                /* event: the moved instructions */
-    p=emit(p,(const unsigned char[]){0xff,0x25,0,0,0,0},6); p=emit(p,&event_back,8); /* jmp [rip]: into OnTimelineEvent */
-    hook(event,event_moved,stub);
+    p=code_emit(p,(const unsigned char[]){0x80,0xbf,0xb5,0,0,0,0x00, 0x74,15},9);    /* cmp byte [rdi+0xb5],0; je event */
+    p=code_emit(p,(const unsigned char[]){0x48,0x85,0xf6, 0x74,10},5);               /* test rsi,rsi; je event */
+    p=code_emit(p,(const unsigned char[]){0x83,0x7e,0x14,0x03, 0x75,4},6);           /* cmp dword [rsi+0x14],3; jne event */
+    p=code_emit(p,(const unsigned char[]){0x48,0x89,0xf0, 0xc3},4);                  /* mov rax,rsi; ret: the sound is dropped */
+    p=code_resume(p,event,event_moved);                                              /* event: into OnTimelineEvent */
+    code_redirect(event,stub,event_moved);
     return p;
 }
 

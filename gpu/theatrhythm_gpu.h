@@ -2,6 +2,7 @@
  * GnmDriver, VideoOut and kernel event queues, adapted to the native loader. */
 #ifndef THEATRHYTHM_GPU_H
 #define THEATRHYTHM_GPU_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -62,9 +63,6 @@ int theatrhythm_gpu_choice_confirm(const char *title, const char *const *items, 
                                  const unsigned char *png, uint64_t size, const char *caption, const char *unavailable);
 /* 1 while a dialog (save list, text entry) is shown: the game's pad input is held neutral. */
 int theatrhythm_gpu_overlay_captures_input(void);
-/* Opens the Display Settings panel (the Options menu's Display Settings button); 1 while it is open. */
-void theatrhythm_display_settings_open(void);
-int theatrhythm_display_settings_is_open(void);
 /* 1 once per press of F4 (the game's "Exit the game?" window, runtime_exit_prompt.c); any thread. */
 int theatrhythm_gpu_take_exit_request(void);
 /* Ends the game as closing its window does (any thread). */
@@ -88,15 +86,34 @@ int theatrhythm_gpu_vibration_percent(void);
 const char *theatrhythm_pad_map(int keyboard);
 /* Dialog confirm button: 0 Cross confirms, Circle cancels; 1 Circle confirms, Cross cancels. */
 int theatrhythm_gpu_menu_confirm_swap(void);
+/* 1 while settings.ini switch_confirm_swap (THEATRHYTHM_SWITCH_CONFIRM_SWAP, on by default) is on
+ * (runtime_confirm_layout.c); the Cheats page changes it while the game runs. Valid once
+ * theatrhythm_gpu_init returned. */
+int theatrhythm_gpu_switch_confirm_swap(void);
+/* 1 when settings.ini numpad_diagonals (THEATRHYTHM_NUMPAD_DIAGONALS, on by default) is on: the
+ * numpad's 7 9 1 3 tilt the right stick diagonally (runtime_pad.c). */
+int theatrhythm_numpad_diagonals(void);
 /* Button icon set (settings.ini button_icons, THEATRHYTHM_BUTTON_ICONS): "auto" (the device last
- * used), "ps4" (the game's own), "xbox" or "keyboard". Valid once theatrhythm_gpu_init returned. */
+ * used), "ps4" (the game's own), "xbox", "switch" or "keyboard". Valid once theatrhythm_gpu_init
+ * returned. */
 const char *theatrhythm_button_icons(void);
 /* 1 when settings.ini render_resolution (THEATRHYTHM_RENDER_RESOLUTION) is 4k: the game runs in PS4
  * Pro mode with a 3840x2160 video out. Valid once theatrhythm_gpu_init returned. */
 int theatrhythm_render_4k(void);
-/* 1 when settings.ini skip_opening (THEATRHYTHM_SKIP_OPENING) is on: the start goes to the title
- * screen without the start-up logos and the opening movie. Valid once theatrhythm_gpu_init returned. */
+/* 1 when the cheat skip_opening (settings.ini [cheats], THEATRHYTHM_SKIP_OPENING) was on at start: the
+ * start goes to the title screen without the start-up logos and the opening movie. Valid once
+ * theatrhythm_gpu_init returned. */
 int theatrhythm_skip_opening(void);
+/* 1 when the cheat unlock_songs (settings.ini [cheats], THEATRHYTHM_UNLOCK_SONGS) was on at start: the
+ * song lists show every song, whatever the save has unlocked. Valid once theatrhythm_gpu_init returned. */
+int theatrhythm_unlock_songs(void);
+/* The Options menu's Cheats page (runtime_display_page.c): a cheat's value for the next start (0/1),
+ * which a restart puts in place (the Switch A/B swap, switch_confirm_swap, applies at once); save
+ * writes settings.ini's [cheats] section. */
+enum { THEATRHYTHM_CHEAT_UNLOCK_SONGS, THEATRHYTHM_CHEAT_SKIP_OPENING, THEATRHYTHM_CHEAT_SWITCH_CONFIRM_SWAP };
+int theatrhythm_cheat_get(int cheat);
+void theatrhythm_cheat_set(int cheat, int value);
+void theatrhythm_cheats_save(void);
 /* sceCommonDialogInitialize ran (runtime_services.c): the upstream dialog libraries check it. */
 void theatrhythm_gpu_common_dialog_initialized(void);
 /* Master volume of the game's audio (settings.ini master_volume), 0 to 200 percent (100: the
@@ -113,10 +130,33 @@ unsigned long long theatrhythm_gpu_copy_yields(void);
 unsigned long long theatrhythm_gpu_flips(void);
 /* A notice in the corner for `milliseconds` (any thread; the runtime's messages to the player). */
 void theatrhythm_gpu_notice(const char *text, int milliseconds);
-/* Trophy unlocked (any thread): its name as a notice in the corner. The other arguments are kept
- * for the runtime's call: id, description and PNG icon. */
-void theatrhythm_gpu_toast_trophy(int id, const char *title, const char *detail, const unsigned char *png,
-                                 uint64_t png_size);
+/* Trophy unlocked (any thread): a card in the lower right with its PNG icon (0 = none) and name
+ * (empty = none), its heading in `language` (the game's code, "en", "ja"...; empty = English);
+ * nothing when it has neither icon nor name. */
+void theatrhythm_gpu_toast_trophy(int id, const char *title, const char *language,
+                                 const unsigned char *png, uint64_t png_size);
+/* A TFFScores leaderboard (src/runtime_tffscores.c): the selected song's, shown by F7 (or the last
+ * scored song's, for the results' third page). Any thread; the overlay copies it. */
+enum { TFF_BOARD_LOADING, TFF_BOARD_READY, TFF_BOARD_EMPTY, TFF_BOARD_ERROR, TFF_BOARD_ROWS = 100 };
+typedef struct TheatrhythmBoardRow { int rank; char name[64]; uint32_t score, damage; char badge[32]; } TheatrhythmBoardRow;
+typedef struct {
+    const char *title;
+    uint32_t music;
+    int difficulty, style;
+    int state; /* TFF_BOARD_* */
+    const TheatrhythmBoardRow *rows;
+    uint32_t count;
+    int status;          /* the HTTP status (-1: no answer), for TFF_BOARD_ERROR */
+    const char *problem; /* TFF_BOARD_ERROR: what went wrong, for the player */
+} TheatrhythmBoard;
+void theatrhythm_gpu_leaderboard(const TheatrhythmBoard *board);
+/* The selection moved off the leaderboard's song, difficulty or style, or off song select: the board
+ * closes. Any thread. */
+void theatrhythm_gpu_leaderboard_close(void);
+/* The game's next frame without the overlay, as PNG in memory (TFFScores' picture of the results):
+ * request it, then take it: 1 with a malloc'd buffer the caller frees, 0 while it is not ready. */
+void theatrhythm_gpu_request_proof(void);
+int theatrhythm_gpu_take_proof(unsigned char **png, size_t *size);
 #ifdef __cplusplus
 }
 #endif

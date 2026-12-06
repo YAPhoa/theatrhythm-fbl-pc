@@ -24,6 +24,7 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "theatrhythm_overlay.h"
+#include "theatrhythm_toggles.h"
 
 extern Frontend::WindowSDL* g_window;
 std::unique_ptr<Vulkan::Presenter> presenter;
@@ -2296,17 +2297,36 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
     auto* cmdbuf = dcb_gpu_addrs[count - 1];
     const auto size_dw = dcb_sizes_in_bytes[count - 1] / 4;
 
-    std::scoped_lock lk{m_submit_lock};
-    WaitGpuIdle();
+    {
+        std::scoped_lock lk{m_submit_lock};
+        WaitGpuIdle();
 
-    const s32 patch_result =
-        PatchFlipRequest(cmdbuf, size_dw, vo_handle, buf_idx, flip_mode, flip_arg, nullptr /*unk*/);
-    if (patch_result != ORBIS_OK) {
-        return patch_result;
+        const s32 patch_result = PatchFlipRequest(cmdbuf, size_dw, vo_handle, buf_idx, flip_mode,
+                                                  flip_arg, nullptr /*unk*/);
+        if (patch_result != ORBIS_OK) {
+            return patch_result;
+        }
+
+        const s32 result =
+            PerformSubmit(count, const_cast<const u32**>(dcb_gpu_addrs), dcb_sizes_in_bytes,
+                          const_cast<const u32**>(ccb_gpu_addrs), ccb_sizes_in_bytes);
+        if (result != ORBIS_OK) {
+            return result;
+        }
     }
-
-    return PerformSubmit(count, const_cast<const u32**>(dcb_gpu_addrs), dcb_sizes_in_bytes,
-                         const_cast<const u32**>(ccb_gpu_addrs), ccb_sizes_in_bytes);
+    // theatrhythm: the guest reuses memory its draws read once the flip is submitted, and our
+    // command processor can run a frame behind: return once the submission is decoded. Bounded:
+    // a submission may wait on a label the guest writes after this call.
+    constexpr std::chrono::milliseconds kFlipDecodeWait{50};
+    if (!TheatrhythmToggle::Disabled(TheatrhythmToggle::FlipDecodeWait) &&
+        !liverpool->WaitDecoded(kFlipDecodeWait)) {
+        static std::atomic<bool> logged{};
+        if (!logged.exchange(true)) {
+            LOG_WARNING(Lib_GnmDriver, "flip submission not decoded within {} ms",
+                        kFlipDecodeWait.count());
+        }
+    }
+    return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,

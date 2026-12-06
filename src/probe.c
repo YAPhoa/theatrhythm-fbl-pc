@@ -7,6 +7,7 @@
 #include <inttypes.h>
 #include <SDL3/SDL.h>
 #include "runtime.h"
+#include "runtime_custom_charts.h"
 #include "cpu_check.h"
 #include "isa_rewrite.h"
 #include "gpu/theatrhythm_gpu.h"
@@ -17,6 +18,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
+#include <signal.h>
 #else
 #include <pthread.h>
 #include <dirent.h>
@@ -624,6 +626,29 @@ static int thread_frames(CONTEXT *c, uintptr_t *out, uintptr_t low, uintptr_t hi
     }
     return n;
 }
+/* abort() (std::terminate, a failed host assert): the UCRT raises SIGABRT on the aborting thread
+ * before it fast-fails, which no exception handler sees. Reported as a fault: a Fault: line, the
+ * thread's frames walked live from here (above this frame its stack no longer changes), exit 3. */
+static void fatal_abort(int sig) {
+    (void)sig;
+    if (__atomic_exchange_n(&fatal_reported,1,__ATOMIC_ACQ_REL)) { Sleep(INFINITE); }
+    CONTEXT c;
+    RtlCaptureContext(&c);
+    fprintf(stderr,"Fault: abort() (thread %lu)\n",GetCurrentThreadId());
+    MEMORY_BASIC_INFORMATION info;
+    uintptr_t frames[HANG_FRAMES];
+    int n=0;
+    if (VirtualQuery((void *)(uintptr_t)c.Rsp,&info,sizeof(info)) && info.State==MEM_COMMIT)
+        n=thread_frames(&c,frames,(uintptr_t)c.Rsp,(uintptr_t)info.BaseAddress+info.RegionSize);
+    char where[MAX_PATH+64];
+    for (int i=0;i<n;++i) {
+        describe_address(where,sizeof(where),frames[i]);
+        fprintf(stderr,"  #%d %s\n",i,where);
+    }
+    if (isa_table) isa_rewrite_report(isa_table,stderr);
+    fflush(NULL);
+    TerminateProcess(GetCurrentProcess(),3);
+}
 /* Every other thread: name, tid, CPU time and frames, one line each. A thread is suspended while
  * its registers and stack are copied (copy_stack), then walked on the copy. */
 static void dump_threads(void) {
@@ -729,7 +754,8 @@ static void start_hang_watch(void) {
     if (!pthread_create(&thread,NULL,hang_watch,NULL)) pthread_detach(thread);
 #endif
 }
-/* param.sfo lookup: string or integer value of key, 0 when absent. */
+/* param.sfo lookup: string or integer value of key, 0 when absent. Offsets add up in 64 bits and
+ * a key counts only when its NUL is inside the file. */
 static int sfo_value(const char *path, const char *key, char *text, size_t text_size, uint32_t *number) {
     FILE *f=fopen(path,"rb");
     if (!f) return 0;
@@ -738,15 +764,17 @@ static int sfo_value(const char *path, const char *key, char *text, size_t text_
     if (n<20 || memcmp(data,"\0PSF",4)) return 0;
     uint32_t keys, values, count;
     memcpy(&keys,data+8,4); memcpy(&values,data+12,4); memcpy(&count,data+16,4);
-    for (uint32_t i=0;i<count && 20+i*16+16<=n;++i) {
+    size_t key_size=strlen(key)+1;
+    for (uint64_t i=0;i<count && 20+i*16+16<=n;++i) {
         const unsigned char *e=data+20+i*16;
         uint16_t key_offset, format; uint32_t length, offset;
         memcpy(&key_offset,e,2); memcpy(&format,e+2,2); memcpy(&length,e+4,4); memcpy(&offset,e+12,4);
-        if (keys+key_offset>=n || values+offset+length>n || strcmp((const char *)data+keys+key_offset,key)) continue;
-        if (format==0x0404 && number && length>=4) { memcpy(number,data+values+offset,4); return 1; }
+        uint64_t key_at=(uint64_t)keys+key_offset, value_at=(uint64_t)values+offset;
+        if (key_at>=n || value_at+length>n || key_size>n-key_at || memcmp(data+key_at,key,key_size)) continue;
+        if (format==0x0404 && number && length>=4) { memcpy(number,data+value_at,4); return 1; }
         if (text && text_size) {
             size_t copy=length<text_size-1 ? length : text_size-1;
-            memcpy(text,data+values+offset,copy); text[copy]=0;
+            memcpy(text,data+value_at,copy); text[copy]=0;
         }
         return 1;
     }
@@ -816,7 +844,7 @@ static void configure_button_icons(const char *boot) {
     runtime_button_icons_configure(icons,pad,theatrhythm_button_icons());
 }
 
-/* Display Settings icon in the Options menu: the Config atlas bundle scripts/config_icon.py wrote
+/* Display Settings and Cheats icons in the Options menu: the Config atlas bundle scripts/config_icon.py wrote
  * next to boot.bin, served in place of the game's at both paths the game may open it by. 1 when
  * mounted. */
 static int mount_config_icon(const char *boot) {
@@ -827,11 +855,11 @@ static int mount_config_icon(const char *boot) {
     char host[512], guest[128];
     snprintf(host,sizeof(host),"%.*sconfig_icon/display.bundle",slash ? (int)(slash-boot+1) : 0,boot);
     FILE *f=fopen(host,"rb");
-    if (!f) { printf("Config icon: %s missing (python run.py prepare); Display Settings shows Logo Usage's icon\n",host); return 0; }
+    if (!f) { printf("Config icon: %s missing (python run.py prepare); Display Settings and Cheats show Logo Usage's icon\n",host); return 0; }
     fclose(f);
     for (size_t i=0;i<sizeof(prefixes)/sizeof(*prefixes);++i) {
         snprintf(guest,sizeof(guest),"%s%s",prefixes[i],bundle);
-        if (runtime_file_mount(guest,host)) { printf("Config icon: cannot mount %s; Display Settings shows Logo Usage's icon\n",host); return 0; }
+        if (runtime_file_mount(guest,host)) { printf("Config icon: cannot mount %s; Display Settings and Cheats show Logo Usage's icon\n",host); return 0; }
     }
     printf("Config icon: %s\n",host);
     return 1;
@@ -977,12 +1005,18 @@ int main(int argc, char **argv) {
         sfo_value(sfo,"APP_VER",version,sizeof(version),NULL); /* the patch's version (VERSION stays the disc's) */
         runtime_game_identify(title_id,version,app0,argv[1]);
         if (dlc_dir && dlc_dir[0]) runtime_content_extra_dir(dlc_dir, title_id[0] ? title_id : NULL, app0);
+        runtime_custom_charts_configure(app0, user_dir ? user_dir : "user");
     }
     theatrhythm_gpu_register_kernel();
 #ifdef _WIN32
     SYSTEM_INFO system_info; GetSystemInfo(&system_info); page_size = system_info.dwPageSize;
+    /* 64 KiB left for the handlers after a stack overflow (Windows keeps about a page), enough to
+     * print the fault report; guest threads ask for the same (runtime_thread.c, host_start). */
+    ULONG stack_guarantee = 64 << 10;
+    SetThreadStackGuarantee(&stack_guarantee);
     AddVectoredExceptionHandler(1, vectored_fault);
     SetUnhandledExceptionFilter(unhandled_fault);
+    signal(SIGABRT, fatal_abort);
     if (getenv("THEATRHYTHM_STRICT_HANDLES")) {
         PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY strict={0};
         strict.RaiseExceptionOnInvalidHandleReference=1;
@@ -1151,16 +1185,17 @@ int main(int argc, char **argv) {
     if (!isa_table && cpu_missing_sets) { printf("STOP: this CPU lacks %s and no rewrite table matches the image\n", missing); return 20; }
     /* The stubs follow the image in the same low mapping (rel32 jmps reach them). */
     size_t stub_area = isa_table ? round_page(isa_stub_area_size(isa_table)) : 0;
-    /* Six more pages after them: the Display Settings page's hook stubs (runtime_display_page.c),
-     * the field walk's stub (runtime_field_walk.c), the DLC bonus row's (runtime_dlc_bonus.c), the
-     * Xbox pad's (runtime_xbox_pad.c), the logo and opening skip's (runtime_skip_opening.c) and the exit
-     * prompt's (runtime_exit_prompt.c). On Windows the red-zone trampolines follow (redzone_protect). */
+    /* Then the game-code hooks' stubs: a page for each runtime_*_install below (the field walk's also
+     * holds the list scroll's), then the custom songs' CUSTOM_CHARTS_PAGES (runtime_custom_charts.c,
+     * installed last: some of its hooks chain onto the others). On Windows the red-zone trampolines
+     * follow (redzone_protect). */
+    const size_t hook_area = (10 + CUSTOM_CHARTS_PAGES) * page_size;
 #ifdef _WIN32
     size_t redzone_area = REDZONE_TRAMPOLINES;
 #else
     size_t redzone_area = 0;
 #endif
-    image = allocate(round_page(size) + stub_area + 6 * page_size + redzone_area);
+    image = allocate(round_page(size) + stub_area + hook_area + redzone_area);
     printf("Runtime: guest image at %p (guest offsets are relative to it)\n", (void *)image);
     unsigned char *stubs = image + round_page(size);
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
@@ -1262,11 +1297,14 @@ int main(int argc, char **argv) {
                 protect(hook_stub, page_size, 5);
                 display_page = 1;
             }
+        /* The field walk's page also holds the list scroll's stub (runtime_list_scroll.c) after 256 bytes. */
         unsigned char *walk_stub = hook_stub + page_size;
         for (uint64_t m = 0; m < module_count; ++m)
-            if (!strcmp(modules[m].name, "Il2CppUserAssemblies.prx") &&
-                !runtime_field_walk_install(image, modules[m].base, walk_stub, page_size))
-                protect(walk_stub, page_size, 5);
+            if (!strcmp(modules[m].name, "Il2CppUserAssemblies.prx")) {
+                const int walk = !runtime_field_walk_install(image, modules[m].base, walk_stub, 256);
+                if ((!runtime_list_scroll_install(image, modules[m].base, walk_stub + 256, page_size - 256)) | walk)
+                    protect(walk_stub, page_size, 5);
+            }
         unsigned char *bonus_stub = walk_stub + page_size;
         for (uint64_t m = 0; m < module_count; ++m)
             if (!strcmp(modules[m].name, "Il2CppUserAssemblies.prx") &&
@@ -1287,6 +1325,34 @@ int main(int argc, char **argv) {
             if (!strcmp(modules[m].name, "Il2CppUserAssemblies.prx") &&
                 !runtime_exit_prompt_install(image, modules[m].base, exit_stub, page_size, display_page))
                 protect(exit_stub, page_size, 5);
+        unsigned char *timing_stub = exit_stub + page_size;
+        for (uint64_t m = 0; m < module_count; ++m)
+            if (!strcmp(modules[m].name, "Il2CppUserAssemblies.prx") &&
+                !runtime_judgement_hooks_install(image, modules[m].base, timing_stub, page_size))
+                protect(timing_stub, page_size, 5);
+        unsigned char *trophy_stub = timing_stub + page_size;
+        for (uint64_t m = 0; m < module_count; ++m)
+            if (!strcmp(modules[m].name, "Il2CppUserAssemblies.prx") &&
+                !runtime_trophy_feat_install(image, modules[m].base, trophy_stub, page_size))
+                protect(trophy_stub, page_size, 5);
+        unsigned char *confirm_stub = trophy_stub + page_size;
+        for (uint64_t m = 0; m < module_count; ++m)
+            if (!theatrhythm_gpu_menu_confirm_swap() && !strcmp(modules[m].name, "Il2CppUserAssemblies.prx") &&
+                !runtime_confirm_layout_install(image, modules[m].base, confirm_stub, page_size))
+                protect(confirm_stub, page_size, 5);
+        unsigned char *results_stub = confirm_stub + page_size;
+        for (uint64_t m = 0; m < module_count; ++m)
+            if (!strcmp(modules[m].name, "Il2CppUserAssemblies.prx") &&
+                !runtime_results_page_install(image, modules[m].base, results_stub, page_size))
+                protect(results_stub, page_size, 5);
+        unsigned char *custom_stub = results_stub + page_size;
+        for (uint64_t m = 0; m < module_count; ++m)
+            if (!strcmp(modules[m].name, "Il2CppUserAssemblies.prx") &&
+                !runtime_custom_charts_install(image, modules[m].base, custom_stub, CUSTOM_CHARTS_PAGES * page_size))
+                protect(custom_stub, CUSTOM_CHARTS_PAGES * page_size, 5);
+        for (uint64_t m = 0; m < module_count; ++m)
+            if (theatrhythm_unlock_songs() && !strcmp(modules[m].name, "Il2CppUserAssemblies.prx"))
+                runtime_unlock_songs_install(image, modules[m].base);
         runtime_game_code_close();
     }
 #ifdef _WIN32
@@ -1307,7 +1373,7 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     /* Page tracking runs with the GPU only. */
     if (code_before) {
-        unsigned char *trampolines = stubs + stub_area + 6 * page_size;
+        unsigned char *trampolines = stubs + stub_area + hook_area;
         redzone_protect(image, size, trampolines, code_before, segments, ns, modules, module_count, &main_module);
         redzone_probe_setup();
         protect(trampolines, redzone_area, 5);

@@ -19,7 +19,7 @@ start theatrhythm-fbl.exe or the desktop shortcut it offers.
 
     theatrhythm-fbl.exe, theatrhythm-setup.exe (debug info stripped), the DLLs the game needs
                     (from MSYS2 CLANG64)
-    release.txt     this release; the setup stamps the image it prepares with it (src/launch.c)
+    release.txt     this release; the setup stamps the image it prepares with it (src/prepared_stamp.h)
     README.txt, LICENSE.txt
     prepare/        run.py, scripts/, the patch assets and settings.example.ini, run by the setup;
                     prepare/python/ holds Python for it when --python names the python.org
@@ -85,9 +85,11 @@ ICON = PORT / 'packaging' / 'windows' / 'theatrhythm-fbl.ico'
 # What prepare/run.py needs: the scripts, the assets they read and the template of settings.ini.
 PREPARE_FILES = ['run.py', 'settings.example.ini', *sorted(f'scripts/{p.name}' for p in (PORT / 'scripts').glob('*.py')),
                  *sorted(f'assets/button_icons/{p.name}' for p in (PORT / 'assets' / 'button_icons').glob('*.bc7')),
-                 'assets/config_icon/display.bc7', 'assets/controller_pad/xbox.bc7']
+                 *sorted(f'assets/config_icon/{p.name}' for p in (PORT / 'assets' / 'config_icon').glob('*.bc7')),
+                 *sorted(f'assets/controller_pad/{p.name}' for p in (PORT / 'assets' / 'controller_pad').glob('*.bc7'))]
 # The DLC maker's release (--dlcmaker): its program and the ffmpeg it runs.
 DLCMAKER = PORT / 'tools' / 'dlcmaker'
+DLCMAKER_ICON = DLCMAKER / 'app' / 'theatrhythm-dlcmaker.ico'
 DLCMAKER_EXE = DLCMAKER / 'app' / 'out' / ('theatrhythm-dlcmaker' if LINUX else 'theatrhythm-dlcmaker.exe')
 # The glitch kit that --debug ships in diagnose/.
 DIAGNOSE = PORT / 'packaging' / 'windows' / 'diagnose'
@@ -103,15 +105,16 @@ eboot.bin, sce_module, sce_sys and Media. No game files are included.
 2. Press Play Game, or later start theatrhythm-fbl.exe or the shortcut.
 
 Run theatrhythm-setup.exe again to change the game or save folder. After unpacking a newer release
-over this folder, run it once more: it keeps your folders and settings.
+over this folder, just start the game: it prepares itself again, keeping your folders and settings.
 
 Custom songs: the DLC maker, a separate download on the releases page, turns your own music,
 charts and art into add-on packs and installs them into your save folder. How to use it:
 https://github.com/YAPhoa/theatrhythm-fbl-pc/tree/master/tools/dlcmaker
 
 settings.ini (made by the setup) holds the window, audio and control options; one in your save
-folder is read instead, and the in-game Options > Display Settings page (or F10) saves the display
-ones there. If the game stops, the reason is in
+folder is read instead, and the in-game Options > Display Settings page saves the display
+ones there. Options > Cheats there can unlock all music for Music Stages (your save data is not
+affected) and skip the opening movie. If the game stops, the reason is in
 theatrhythm.log, in the log folder of your save folder. Shader caches are kept per PC in
 %LOCALAPPDATA%\\Theatrhythm Final Bar Line.
 
@@ -125,21 +128,23 @@ You need a decrypted dump of your own copy of the game (PS4, version 1.00): the 
 eboot.bin, sce_module, sce_sys and Media. No game files are included.
 
 1. Run theatrhythm-setup (from a file manager, or ./theatrhythm-setup in a terminal). Pick the
-   game folder and where your saves go. It prepares the game from your dump (a few seconds) and
-   offers an entry in your application menu (Steam's "Add a Non-Steam Game" lists it too).
-   From a terminal it also takes: ./theatrhythm-setup --game <dump> [--save <folder>]
-2. Start the game from the menu entry, or run ./theatrhythm-fbl.
+   game folder and where your saves go, then press Install. It prepares the game from your dump
+   (a few seconds) and offers an entry in your application menu (Steam's "Add a Non-Steam Game"
+   lists it too). With no display it asks in the terminal instead, and it also takes:
+   ./theatrhythm-setup --game <dump> [--save <folder>]
+2. Press Play Game, or later start the game from the menu entry or run ./theatrhythm-fbl.
 
 Run theatrhythm-setup again to change the game or save folder. After unpacking a newer release
-over this folder, run it once more: it keeps your folders and settings.
+over this folder, just start the game: it prepares itself again, keeping your folders and settings.
 
 Custom songs: the DLC maker, a separate download on the releases page, turns your own music,
 charts and art into add-on packs and installs them into your save folder. How to use it:
 https://github.com/YAPhoa/theatrhythm-fbl-pc/tree/master/tools/dlcmaker
 
 settings.ini (made by the setup) holds the window, audio and control options; one in your save
-folder is read instead, and the in-game Options > Display Settings page (or F10) saves the display
-ones there. If the game stops, the reason is in
+folder is read instead, and the in-game Options > Display Settings page saves the display
+ones there. Options > Cheats there can unlock all music for Music Stages (your save data is not
+affected) and skip the opening movie. If the game stops, the reason is in
 theatrhythm.log, in the log folder of your save folder. Shader caches are kept per PC in
 ~/.cache/theatrhythm-fbl.
 
@@ -284,7 +289,7 @@ def ico_png(ico, size=256):
 def release_name(product='theatrhythm-fbl-pc'):
     """<product>-<commit> (v1.0.6, or v1.0.6-3-g1a2b3c4 after the tag), or -<commit>-dirty-<date>-<time>
     for uncommitted work: what release.txt and the zip are named after. Two releases from one dirty
-    tree differ by the packaging time, so the launcher asks for the setup again after either is
+    tree differ by the packaging time, so the game prepares itself again after either is
     unpacked; a commit names its release by itself."""
     def git(*args):
         return subprocess.run(['git', *args], cwd=PORT, capture_output=True, text=True).stdout.strip()
@@ -363,8 +368,9 @@ def package_dlcmaker(a, bin_dir):
             strip(lib, out / 'lib' / lib.name, bin_dir, '--strip-unneeded')
             set_rpath(out / 'lib' / lib.name, '$ORIGIN')
             shipped.append(f'lib/{lib.name}')
-        (out / 'theatrhythm-fbl.png').write_bytes(ico_png(ICON))  # the window's icon
-        shipped.append('theatrhythm-fbl.png')
+        (out / 'theatrhythm-dlcmaker.png').write_bytes(ico_png(DLCMAKER_ICON))  # the window's icon
+        shipped.append('theatrhythm-dlcmaker.png')
+        (out / 'theatrhythm-fbl.png').unlink(missing_ok=True)  # the icon's name before the DLC maker had its own
     else:
         # A static ffmpeg.exe needs no DLLs; MSYS2's needs ~110 (the program itself links statically).
         libs = dll_closure(ffmpeg, bin_dir)
@@ -416,21 +422,20 @@ def single_exe(folder, names, release, target):
             out.write(struct.pack('<Q', size) + release.encode().ljust(120, b'\0') + PAYLOAD_MAGIC)
 
 
-def appimage(folder, target, tool, runtime):
-    """The DLC maker's Linux release as an AppImage of the folder (AppRun starts the window), made by
+def appimage(folder, target, tool, runtime, name='theatrhythm-dlcmaker', title='Theatrhythm Final Bar Line DLC maker',
+             comment='Custom songs for Theatrhythm Final Bar Line on PC', categories='AudioVideo;'):
+    """A Linux release as an AppImage of the folder (AppRun starts `name`, the program in it), made by
     appimagetool with the given type2 runtime (both pinned in .github/workflows/build.yml)."""
     if not (tool and runtime):
-        raise SystemExit('--zip with --dlcmaker on Linux needs --appimagetool and --appimage-runtime (see docs/building.md)')
+        raise SystemExit('the AppImage needs --appimagetool and --appimage-runtime (see docs/building.md)')
     with tempfile.TemporaryDirectory() as tmp:
-        appdir = Path(tmp) / 'theatrhythm-dlcmaker.AppDir'
+        appdir = Path(tmp) / f'{name}.AppDir'
         shutil.copytree(folder, appdir, symlinks=True, ignore=shutil.ignore_patterns('dlcmaker.ini'))
-        (appdir / 'AppRun').write_bytes(b'#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/theatrhythm-dlcmaker" "$@"\n')
+        (appdir / 'AppRun').write_bytes(f'#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/{name}" "$@"\n'.encode())
         (appdir / 'AppRun').chmod(0o755)
-        (appdir / 'theatrhythm-dlcmaker.desktop').write_bytes(
-            b'[Desktop Entry]\nType=Application\nName=Theatrhythm Final Bar Line DLC maker\n'
-            b'Comment=Custom songs for Theatrhythm Final Bar Line on PC\nExec=theatrhythm-dlcmaker\n'
-            b'Icon=theatrhythm-dlcmaker\nCategories=AudioVideo;\nTerminal=false\n')
-        shutil.copy2(appdir / 'theatrhythm-fbl.png', appdir / 'theatrhythm-dlcmaker.png')
+        (appdir / f'{name}.desktop').write_bytes(
+            f'[Desktop Entry]\nType=Application\nName={title}\nComment={comment}\nExec={name}\n'
+            f'Icon={name}\nCategories={categories}\nTerminal=false\n'.encode())
         target.unlink(missing_ok=True)
         # Extract-and-run: appimagetool is itself an AppImage, and build machines may lack FUSE.
         subprocess.run([str(tool), '--no-appstream', '--runtime-file', str(runtime), str(appdir), str(target)],
@@ -446,8 +451,8 @@ def main():
     p.add_argument('--zip', action='store_true', help='also write out/<release>-<platform>.zip (.tar.gz on Linux) and its -symbols')
     p.add_argument('--debug', action='store_true', help='keep debug info in the exes and ship the diagnose/ kit')
     p.add_argument('--dlcmaker', action='store_true', help="package the DLC maker's own release instead")
-    p.add_argument('--appimagetool', type=Path, help='with --dlcmaker --zip on Linux: appimagetool-x86_64.AppImage')
-    p.add_argument('--appimage-runtime', type=Path, help="with --dlcmaker --zip on Linux: the type2 runtime (runtime-x86_64)")
+    p.add_argument('--appimagetool', type=Path, help='on Linux, with --dlcmaker --zip: appimagetool-x86_64.AppImage')
+    p.add_argument('--appimage-runtime', type=Path, help="on Linux, with --dlcmaker --zip: the type2 runtime (runtime-x86_64)")
     a = p.parse_args()
     bin_dir = Path(os.environ.get('MSYS2_ROOT', r'C:\msys64')) / 'clang64' / 'bin'
     if a.dlcmaker:

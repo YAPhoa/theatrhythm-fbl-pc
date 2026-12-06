@@ -19,11 +19,10 @@ static const GameSite sites[SITES]={
 static const unsigned char run_threshold[]={0x5a,0x85,0x4d,0x38}; /* the game's 4.9e-5f */
 #define WALK_SITE_LENGTH 12
 
-static unsigned char *emit(unsigned char *p, const void *bytes, size_t size) { memcpy(p,bytes,size); return p+size; }
 /* A rip-relative disp32 at `p` (the instruction ends `end` bytes after p) to `target`. */
 static unsigned char *rel32(unsigned char *p, int end, const unsigned char *target) {
     const int32_t rel=(int32_t)(target-(p+end));
-    return emit(p,&rel,4);
+    return code_emit(p,&rel,4);
 }
 
 int runtime_field_walk_install(unsigned char *image, uint64_t module_base, unsigned char *stubs, size_t size) {
@@ -42,28 +41,26 @@ int runtime_field_walk_install(unsigned char *image, uint64_t module_base, unsig
     unsigned char *data=stubs+128, *p=stubs; /* data: 60.0f, the run threshold */
     const float sixty=60.0f;
     memcpy(data,&sixty,4); memcpy(data+4,run_threshold,4);
-    const uint64_t delta_time=(uint64_t)(uintptr_t)(module+at[TIME_GET_DELTA_TIME].offset), back=(uint64_t)(uintptr_t)(site+WALK_SITE_LENGTH);
-    p=emit(p,(const unsigned char[]){0xf3,0x0f,0x58,0xc1},4);                   /* addss xmm0,xmm1: the distance */
-    p=emit(p,(const unsigned char[]){0x48,0x83,0xec,0x40},4);                   /* sub rsp,0x40 (rsp stays 16-aligned) */
-    p=emit(p,(const unsigned char[]){0x0f,0x11,0x04,0x24},4);                   /* movups [rsp],xmm0 */
-    p=emit(p,(const unsigned char[]){0x0f,0x11,0x54,0x24,0x10},5);              /* movups [rsp+0x10],xmm2 (position xy) */
-    p=emit(p,(const unsigned char[]){0x0f,0x11,0x5c,0x24,0x20},5);              /* movups [rsp+0x20],xmm3 (position z) */
-    p=emit(p,(const unsigned char[]){0x48,0xb8},2); p=emit(p,&delta_time,8);    /* mov rax,get_deltaTime */
-    p=emit(p,(const unsigned char[]){0xff,0xd0},2);                             /* call rax: xmm0 = dt */
-    p=emit(p,(const unsigned char[]){0x0f,0x10,0x0c,0x24},4);                   /* movups xmm1,[rsp] */
-    p=emit(p,(const unsigned char[]){0xf3,0x0f,0x59,0x05},4); p=rel32(p,4,data); /* mulss xmm0,[60.0] */
-    p=emit(p,(const unsigned char[]){0x0f,0x57,0xd2, 0x0f,0x2e,0xc2, 0x76,0x08},8); /* xorps xmm2,xmm2; ucomiss xmm0,xmm2; jbe keep */
-    p=emit(p,(const unsigned char[]){0xf3,0x0f,0x59,0xc0, 0xf3,0x0f,0x5e,0xc8},8); /* mulss xmm0,xmm0; divss xmm1,xmm0 */
-    p=emit(p,(const unsigned char[]){0x0f,0x28,0xc1},3);                        /* keep: movaps xmm0,xmm1 */
-    p=emit(p,(const unsigned char[]){0x0f,0x10,0x54,0x24,0x10},5);              /* movups xmm2,[rsp+0x10] */
-    p=emit(p,(const unsigned char[]){0x0f,0x10,0x5c,0x24,0x20},5);              /* movups xmm3,[rsp+0x20] */
-    p=emit(p,(const unsigned char[]){0x48,0x83,0xc4,0x40},4);                   /* add rsp,0x40 */
-    p=emit(p,(const unsigned char[]){0x0f,0x2e,0x05},3); p=rel32(p,4,data+4);  /* ucomiss xmm0,[run threshold] */
-    p=emit(p,(const unsigned char[]){0xff,0x25,0,0,0,0},6); p=emit(p,&back,8);  /* jmp [rip]: the jae */
+    const uint64_t delta_time=(uint64_t)(uintptr_t)(module+at[TIME_GET_DELTA_TIME].offset);
+    p=code_emit(p,(const unsigned char[]){0xf3,0x0f,0x58,0xc1},4);                   /* addss xmm0,xmm1: the distance */
+    p=code_emit(p,(const unsigned char[]){0x48,0x83,0xec,0x40},4);                   /* sub rsp,0x40 (rsp stays 16-aligned) */
+    p=code_emit(p,(const unsigned char[]){0x0f,0x11,0x04,0x24},4);                   /* movups [rsp],xmm0 */
+    p=code_emit(p,(const unsigned char[]){0x0f,0x11,0x54,0x24,0x10},5);              /* movups [rsp+0x10],xmm2 (position xy) */
+    p=code_emit(p,(const unsigned char[]){0x0f,0x11,0x5c,0x24,0x20},5);              /* movups [rsp+0x20],xmm3 (position z) */
+    p=code_emit(p,(const unsigned char[]){0x48,0xb8},2); p=code_emit(p,&delta_time,8);    /* mov rax,get_deltaTime */
+    p=code_emit(p,(const unsigned char[]){0xff,0xd0},2);                             /* call rax: xmm0 = dt */
+    p=code_emit(p,(const unsigned char[]){0x0f,0x10,0x0c,0x24},4);                   /* movups xmm1,[rsp] */
+    p=code_emit(p,(const unsigned char[]){0xf3,0x0f,0x59,0x05},4); p=rel32(p,4,data); /* mulss xmm0,[60.0] */
+    p=code_emit(p,(const unsigned char[]){0x0f,0x57,0xd2, 0x0f,0x2e,0xc2, 0x76,0x08},8); /* xorps xmm2,xmm2; ucomiss xmm0,xmm2; jbe keep */
+    p=code_emit(p,(const unsigned char[]){0xf3,0x0f,0x59,0xc0, 0xf3,0x0f,0x5e,0xc8},8); /* mulss xmm0,xmm0; divss xmm1,xmm0 */
+    p=code_emit(p,(const unsigned char[]){0x0f,0x28,0xc1},3);                        /* keep: movaps xmm0,xmm1 */
+    p=code_emit(p,(const unsigned char[]){0x0f,0x10,0x54,0x24,0x10},5);              /* movups xmm2,[rsp+0x10] */
+    p=code_emit(p,(const unsigned char[]){0x0f,0x10,0x5c,0x24,0x20},5);              /* movups xmm3,[rsp+0x20] */
+    p=code_emit(p,(const unsigned char[]){0x48,0x83,0xc4,0x40},4);                   /* add rsp,0x40 */
+    p=code_emit(p,(const unsigned char[]){0x0f,0x2e,0x05},3); p=rel32(p,4,data+4);  /* ucomiss xmm0,[run threshold] */
+    p=code_jump(p,site+WALK_SITE_LENGTH);                                      /* the jae */
     if (p>data) return -1;
-    const int32_t jump=(int32_t)(stubs-(site+5));
-    site[0]=0xe9; memcpy(site+1,&jump,4);
-    memset(site+5,0x90,WALK_SITE_LENGTH-5); /* never run: the stub jumps past them */
+    code_redirect(site,stubs,WALK_SITE_LENGTH);
     printf("Field walk: the party's walk and run follow the frame time\n");
     return 0;
 }

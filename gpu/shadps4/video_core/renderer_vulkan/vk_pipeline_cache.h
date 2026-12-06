@@ -187,6 +187,8 @@ public:
 
     static std::string GetShaderName(Shader::HwStage stage, u64 hash,
                                      std::optional<size_t> perm = {});
+    /// theatrhythm: the disk store's name for a graphics pipeline key's hash.
+    static std::string GraphicsKeyName(u64 hash);
 
     auto& GetProfile() const {
         return profile;
@@ -298,6 +300,9 @@ private:
     [[nodiscard]] size_t NewPermutationIndex(const Program& program) const;
     /// False when this pipeline key is already in the store (nothing to write).
     bool NewPipelineKey(const std::string& name);
+    /// theatrhythm: whether the disk store has this graphics pipeline key (false with the
+    /// SavedPipelinesNow toggle off).
+    [[nodiscard]] bool SavedPipelineKey(const GraphicsPipelineKey& key) const;
     void ReportDiskShaders();
     /// theatrhythm: shader translations started (async and on the GPU thread), for the corner note.
     u64 compiles_started = 0, compiles_reported = 0;

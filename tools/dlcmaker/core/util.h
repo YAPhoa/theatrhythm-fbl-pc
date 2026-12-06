@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -64,6 +65,9 @@ struct Captured {
     std::string out, err;
 };
 Captured capture(const std::vector<std::string>& args);
+// Runs `args` in `cwd` (stdin empty, no console window) and passes each line it prints, stdout and stderr
+// together, to `line` without its line end. Returns its exit code, or -1 when it cannot start.
+int run_lines(const std::vector<std::string>& args, const fs::path& cwd, const std::function<void(const std::string&)>& line);
 std::string command_text(const std::vector<std::string>& args); // the command as Python's CalledProcessError shows it
 
 void print(std::string_view line);      // stdout, with a newline, flushed

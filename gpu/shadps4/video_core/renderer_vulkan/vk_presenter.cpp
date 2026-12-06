@@ -28,6 +28,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <csetjmp>
 #include <cstring>
 #include <ctime>
@@ -36,6 +37,7 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <sstream>
 #include <system_error>
@@ -228,9 +230,16 @@ std::filesystem::path ScreenshotPath() {
     return dir / name;
 }
 
-/// Records the copy of `image` (layout TransferSrcOptimal) and saves it once the GPU is done.
+// theatrhythm: TFFScores' picture of the results (src/runtime_tffscores.c, after limen123's fork):
+// the same capture, kept as PNG in memory for theatrhythm_gpu_take_proof instead of saved.
+std::atomic<bool> proof_requested{false};
+std::mutex proof_mutex;
+std::vector<u8> proof_png; // empty until the capture is done
+
+/// Records the copy of `image` (layout TransferSrcOptimal) and saves it once the GPU is done (or,
+/// for `proof`, keeps it for theatrhythm_gpu_take_proof).
 void CaptureScreenshot(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
-                       const Frame& frame) {
+                       const Frame& frame, bool proof = false) {
     const VkBufferCreateInfo buffer_ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                        .size = VkDeviceSize(frame.width) * frame.height * 4,
                                        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
@@ -256,7 +265,8 @@ void CaptureScreenshot(const Instance& instance, Scheduler& scheduler, vk::Comma
                            vk::DependencyFlags{}, to_host, {}, {});
     scheduler.DeferPriorityOperation([allocator = instance.GetAllocator(), buffer, allocation, info,
                                       width = frame.width, height = frame.height, format = frame.format,
-                                      hdr = frame.is_hdr, path = ScreenshotPath()] {
+                                      hdr = frame.is_hdr, proof,
+                                      path = proof ? std::filesystem::path{} : ScreenshotPath()] {
         vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
         std::vector<u8> rgba;
         const bool converted =
@@ -264,12 +274,23 @@ void CaptureScreenshot(const Instance& instance, Scheduler& scheduler, vk::Comma
         vmaDestroyBuffer(allocator, buffer, allocation);
         if (!converted) {
             LOG_ERROR(Render_Vulkan, "Screenshot: unsupported format {}", vk::to_string(format));
-            TheatrhythmOverlay::ShowNotice("Screenshot failed: unsupported image format");
+            if (!proof) {
+                TheatrhythmOverlay::ShowNotice("Screenshot failed: unsupported image format");
+            }
             return;
         }
         size_t png_size = 0;
         void* png = tdefl_write_image_to_png_file_in_memory_ex(rgba.data(), int(width), int(height), 4,
                                                                &png_size, 6, MZ_FALSE);
+        if (proof) {
+            if (png) {
+                std::scoped_lock lock{proof_mutex};
+                const u8* bytes = static_cast<const u8*>(png);
+                proof_png.assign(bytes, bytes + png_size);
+                mz_free(png);
+            }
+            return;
+        }
         bool saved = false;
         if (png) {
 #ifdef _WIN32
@@ -999,6 +1020,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         if (VideoCore::ConsumeGameOnlyScreenshotRequests() != 0) {
             CaptureScreenshot(instance, scheduler, cmdbuf, *frame);
         }
+        if (proof_requested.exchange(false, std::memory_order_acq_rel)) {
+            CaptureScreenshot(instance, scheduler, cmdbuf, *frame, true);
+        }
         if (is_game_frame && !is_reusing_frame && TheatrhythmOverlay::SplashWaiting()) {
             SampleForSplash(instance, scheduler, cmdbuf, *frame);
         }
@@ -1132,3 +1156,28 @@ void Presenter::SetExpectedGameSize(s32 width, s32 height) {
 }
 
 } // namespace Vulkan
+
+// theatrhythm: TFFScores' picture of the results (see proof_requested above).
+extern "C" void theatrhythm_gpu_request_proof(void) {
+    {
+        std::scoped_lock lock{Vulkan::proof_mutex};
+        Vulkan::proof_png.clear();
+    }
+    Vulkan::proof_requested.store(true, std::memory_order_release);
+}
+
+extern "C" int theatrhythm_gpu_take_proof(unsigned char** png, size_t* size) {
+    std::scoped_lock lock{Vulkan::proof_mutex};
+    if (Vulkan::proof_png.empty()) {
+        return 0;
+    }
+    unsigned char* copy = static_cast<unsigned char*>(std::malloc(Vulkan::proof_png.size()));
+    if (!copy) {
+        return 0;
+    }
+    std::memcpy(copy, Vulkan::proof_png.data(), Vulkan::proof_png.size());
+    *png = copy;
+    *size = Vulkan::proof_png.size();
+    Vulkan::proof_png.clear();
+    return 1;
+}

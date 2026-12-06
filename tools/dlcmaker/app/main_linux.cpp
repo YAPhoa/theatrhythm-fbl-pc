@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // theatrhythm-dlcmaker (Linux): the DLC maker's window, drawn with Dear ImGui on SDL3. It is main.cpp's
-// window (Windows) with the same fields, buttons and stage editor, and behaves the same way: it edits
-// a project folder, the workspace (DLC folders with dlc.json, song folders with song.json, audio, video,
-// art, charts) and checks, builds and installs packs. All project logic is the DLC maker's core (../core,
-// the command line in this same program): the window runs itself with a command (info, set, add-file,
-// new-dlc, new-song, check, build, install, stage-data) and shows what it prints (records.h reads it, as
-// on Windows).
+// window (Windows) with the same fields, buttons and stage editor: what both show and do is the core's
+// (../core/maker.h), and all project logic is the core's command line in this same program. The window
+// runs itself with a command (info, set, add-file, new-dlc, new-song, check, build, install, stage-data)
+// and shows what it prints. This file draws it.
 //
 // Settings (project folder, game folder, save folder, build folder) are kept in dlcmaker.ini next to
 // the program. Its release (tools/package.py --dlcmaker) is an AppImage holding this program, ffmpeg and
@@ -13,13 +11,11 @@
 // to the ones the game's paths.ini names. Files and folders are picked with the desktop's dialogs (SDL:
 // the portal or zenity); without one, the path is typed in.
 
-#include "records.h"
-
 #include "../core/commands.h"
+#include "../core/maker.h"
 #include "../core/util.h"
 
 #include <SDL3/SDL.h>
-#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -33,8 +29,6 @@
 #include "stb_image.h"
 
 #include <algorithm>
-#include <cctype>
-#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -42,14 +36,11 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
-#include <random>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -74,78 +65,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr char kTitle[] = "Theatrhythm Final Bar Line DLC maker";
-
-// --- text and processes ---------------------------------------------------------------------------
-
-std::string lower(std::string s) {
-    for (char& c : s)
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c - 'A' + 'a');
-    return s;
-}
-
-std::string strip(const std::string& s) {
-    size_t a = s.find_first_not_of(" \t\r\""), b = s.find_last_not_of(" \t\r\"");
-    return a == std::string::npos ? "" : s.substr(a, b - a + 1);
-}
-
-fs::path exe_folder() {
-    std::error_code ec;
-    fs::path self = fs::read_symlink("/proc/self/exe", ec);
-    return ec ? fs::current_path() : self.parent_path();
-}
-
-// Runs `args` in `cwd`, stdin from /dev/null, and passes each line it prints (stdout and stderr) to
-// `line`. Returns the exit code (128 + the signal that ended it), or -1 when it cannot start.
-long run(const std::vector<std::string>& args, const fs::path& cwd, const std::function<void(const std::string&)>& line) {
-    int fds[2];
-    if (pipe2(fds, O_CLOEXEC) != 0)
-        return -1;
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&fa, fds[1], STDERR_FILENO);
-    posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
-    std::vector<char*> argv;
-    for (const std::string& a : args)
-        argv.push_back(const_cast<char*>(a.c_str()));
-    argv.push_back(nullptr);
-    pid_t pid = 0;
-    int failed = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&fa);
-    close(fds[1]);
-    if (failed) {
-        close(fds[0]);
-        return -1;
-    }
-    std::string pending;
-    auto emit = [&](std::string_view bytes) {
-        std::string l(bytes);
-        while (!l.empty() && l.back() == '\r')
-            l.pop_back();
-        line(l);
-    };
-    char buf[4096];
-    for (ssize_t n; (n = read(fds[0], buf, sizeof(buf))) != 0;) {
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-        pending.append(buf, static_cast<size_t>(n));
-        for (size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1))
-            emit(std::string_view(pending).substr(0, end));
-    }
-    if (!pending.empty())
-        emit(pending);
-    close(fds[0]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
-}
+using dlcmaker::app::Dlc, dlcmaker::app::Field, dlcmaker::app::Filter, dlcmaker::app::Folder, dlcmaker::app::GameStage,
+    dlcmaker::app::Kind, dlcmaker::app::Maker, dlcmaker::app::Record, dlcmaker::app::StageEditor, dlcmaker::app::Wave;
+using dlcmaker::app::kTitle, dlcmaker::app::kWaves, dlcmaker::app::kWaveSize, dlcmaker::app::kStageNames,
+    dlcmaker::app::kNewSongStages, dlcmaker::app::kDefaultField, dlcmaker::app::lower, dlcmaker::app::strip;
 
 // Starts `args` and leaves it running (xdg-open).
 bool start_detached(const std::vector<std::string>& args) {
@@ -163,153 +86,18 @@ bool start_detached(const std::vector<std::string>& args) {
     return true;
 }
 
-// key=value lines (paths.ini, dlcmaker.ini): UTF-8, # or ; comments.
-std::map<std::string, std::string> read_ini(const fs::path& file) {
-    std::map<std::string, std::string> out;
-    std::ifstream in(file, std::ios::binary);
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (text.rfind("\xEF\xBB\xBF", 0) == 0)
-        text.erase(0, 3);
-    std::istringstream lines(text);
-    for (std::string l; std::getline(lines, l);) {
-        size_t eq = l.find('=');
-        std::string key = lower(strip(l.substr(0, eq)));
-        if (eq == std::string::npos || key.empty() || key[0] == ';' || key[0] == '#')
-            continue;
-        out[key] = strip(l.substr(eq + 1));
-    }
-    return out;
-}
-
-// Names compared as Windows sorts them for people: case aside, digits as numbers ("Ahriman 2" < "Ahriman 10").
-bool natural_less(const std::string& a, const std::string& b) {
-    size_t i = 0, j = 0;
-    while (i < a.size() && j < b.size()) {
-        if (std::isdigit(static_cast<unsigned char>(a[i])) && std::isdigit(static_cast<unsigned char>(b[j]))) {
-            size_t i2 = i, j2 = j;
-            while (i2 < a.size() && std::isdigit(static_cast<unsigned char>(a[i2])))
-                ++i2;
-            while (j2 < b.size() && std::isdigit(static_cast<unsigned char>(b[j2])))
-                ++j2;
-            std::string x = a.substr(i, i2 - i), y = b.substr(j, j2 - j);
-            x.erase(0, std::min(x.find_first_not_of('0'), x.size() - 1));
-            y.erase(0, std::min(y.find_first_not_of('0'), y.size() - 1));
-            if (x.size() != y.size())
-                return x.size() < y.size();
-            if (x != y)
-                return x < y;
-            i = i2, j = j2;
-            continue;
-        }
-        char x = static_cast<char>(std::tolower(static_cast<unsigned char>(a[i]))),
-             y = static_cast<char>(std::tolower(static_cast<unsigned char>(b[j])));
-        if (x != y)
-            return static_cast<unsigned char>(x) < static_cast<unsigned char>(y);
-        ++i, ++j;
-    }
-    return a.size() - i < b.size() - j;
-}
-
-// --- what the commands print (records.h) ----------------------------------------------------------
-
-using Record = dlcmaker::Record<char>;
-using Song = dlcmaker::Song<char, int>;
-using Dlc = dlcmaker::Dlc<char, int>;
-using Model = dlcmaker::Model<char, int>;
-using Wave = dlcmaker::Wave;
-using GameStage = dlcmaker::GameStage<char>;
-using Stages = dlcmaker::Stages<char, SDL_Texture*>; // monster pictures: on the stage editor's renderer
-using SongStage = dlcmaker::SongStage<char>;
-using dlcmaker::issue_summary, dlcmaker::issue_suffix, dlcmaker::is_stage_record;
-using dlcmaker::kWaves, dlcmaker::kWaveSize, dlcmaker::kDefaultStage, dlcmaker::kDefaultField;
-
-// --- fields (as main.cpp's) ----------------------------------------------------------------------
-
-enum class Kind { Text, Stage, ReadOnly, File, Check, Editor };
-struct FieldSpec {
-    const char* key;   // the value in a dlc/song record
-    const char* label;
-    Kind kind;
-    const char* set;   // the key `dlcmaker set` takes (Text, Stage); the role `add-file` takes (File)
-    const char* cue;   // shown while empty (a record key in braces is replaced by its value); a Check's text
-};
-const FieldSpec kDlcFields[] = {
-    {"name", "Pack name:", Kind::Text, "name", nullptr},
-    {"label", "Folder label:", Kind::Text, "label", "{auto_label}"},
-    {"series", "Series name:", Kind::Text, "series.name", "the pack name"},
-    {"package", "Pack number:", Kind::ReadOnly, nullptr, "given on the first build"},
-    {"series_id", "Series number:", Kind::ReadOnly, nullptr, "given on the first build"},
-    {"logo", "Logo:", Kind::File, "logo", "none (a base series' logo is shown)"},
-    {"logo_wide", "Wide logo:", Kind::File, "logo_wide", "none (the logo is used)"},
-};
-const FieldSpec kSongFields[] = {
-    {"title", "Title:", Kind::Text, "title", "the folder name"},
-    {"sort_name", "Sort name:", Kind::Text, "sort_name", "{auto_sort_name}"},
-    {"stage", "Stage:", Kind::Stage, "stage", nullptr},
-    {"copyright", "Copyright:", Kind::Text, "copyright", nullptr},
-    {"start", "Start (s):", Kind::Text, "start", "0"},
-    {"end", "End (s):", Kind::Text, "end", "end of the audio"},
-    {"fade_out", "Fade-out (s):", Kind::Text, "fade_out", "0"},
-    {"chart_offset_ms", "Chart offset (ms):", Kind::Text, "chart_offset_ms", "0"},
-    {"preview_start", "Preview from (s):", Kind::Text, "preview_start", "{auto_preview_start}"},
-    {"preview_end", "Preview to (s):", Kind::Text, "preview_end", "{auto_preview_end}"},
-    {"id", "Song number:", Kind::ReadOnly, nullptr, "given on the first build"},
-    {"length", "Length (s):", Kind::ReadOnly, nullptr, "known after Check"},
-    {"battle_stage", "Battle stage:", Kind::Editor, nullptr, nullptr},
-    {"audio", "Audio:", Kind::File, "audio", "none"},
-    {"movie", "Video:", Kind::File, "movie", "none"},
-    {"audio_from_video", "", Kind::Check, "audio_from_video", "Use audio from the video"},
-    {"jacket", "Jacket:", Kind::File, "jacket", "none (the template song's)"},
-    {"thumbnail", "Thumbnail:", Kind::File, "thumbnail", "none (the template song's)"},
-    {"charts", "Charts:", Kind::File, "chart", "none"},
-};
-const char* const kStages[] = {"battle", "event", "field"};
-const char* const kStageNames[] = {"Battle (enemies, scrolling background)", "Event (the video plays behind the lanes)",
-                                   "Field (the party walks; 9 heights, curved holds)"};
-constexpr int kNewSongStages = 2; // a new song of your own: battle or event
-
-struct Field {
-    const FieldSpec* spec;
-    std::string value, cue; // the text shown, and the grey text while it is empty
-    bool check = false;
-    int stage = 0;
-};
-
-// File dialog filters per add-file role (SDL: extensions separated by ;).
-struct Filter {
-    const char* role;
-    const char* name;
-    const char* pattern;
-};
-const Filter kFilters[] = {
-    {"audio", "Audio", "mp3;ogg;opus;flac;wav;m4a;aac"},
-    {"movie", "Video", "mp4;mkv;webm;mov;avi"},
-    {"jacket", "Images", "png;jpg;jpeg;webp"},
-    {"thumbnail", "Images", "png;jpg;jpeg;webp"},
-    {"logo", "Images", "png;jpg;jpeg;webp"},
-    {"logo_wide", "Images", "png;jpg;jpeg;webp"},
-    {"chart", "Charts (charts.json, basic/expert/ultimate/supreme.json)", "json"},
-};
-
 // --- state ---------------------------------------------------------------------------------------
-
-enum class JobKind { Info, Edit, Run, Stages };
-struct Job {
-    JobKind kind;
-    std::vector<std::string> args; // after this program's name
-    std::string title;             // logged when it starts (Edit, Run)
-};
 
 // An image shown under its file field (the DLC's logos).
 struct Preview {
-    const char* key; // the dlc record's field
-    std::string shown; // path, size and write time of the texture shown
+    const char* key;   // the dlc record's field
+    std::string shown; // file_stamp of the texture shown
     SDL_Texture* tex = nullptr;
     int w = 0, h = 0;
 };
 
 // A question in a box over the window: buttons (the first is Enter's, the last Esc's), or a name to
-// type (and a stage for a new song). `done` gets the button's index, -1 for Esc.
+// type (and a stage for a new song). `done` gets the button's index.
 struct Dialog {
     std::string text;
     std::vector<std::string> buttons;
@@ -328,29 +116,27 @@ struct Surface {
     ImGuiContext* ctx = nullptr;
 };
 
+// The stage editor's window: the core's StageEditor (A), and its monster picker (B) to the right.
+struct StageWindow {
+    Surface s;
+    StageEditor e;
+    int home_x = 0; // where A was when the picker opened
+    bool focus_search = false, grid_top = false, list_top = false;
+    bool finished = false, ok = false;
+    std::map<int, SDL_Texture*> pictures; // monster pictures, on its renderer
+};
+
 struct Ui {
     Surface main;
     float scale = 1;
-    std::string workspace, game, save; // the folder boxes
-    std::string dlc;                   // the game's extra DLC folder (paths.ini dlc=): its packs' IDs are skipped
-    std::vector<Field> fields;         // every field of kDlcFields and kSongFields
-    std::string heading;
-    std::vector<std::vector<std::string>> chart_rows, problem_rows;
     Preview previews[2] = {{"logo", "", nullptr, 0, 0}, {"logo_wide", "", nullptr, 0, 0}};
     std::string log;
     bool log_scroll = false;
-    fs::path root;                     // the program's folder
-    fs::path home;                     // where the player put it: the AppImage's folder, else root
-    Model model;
-    int sel_dlc = -1, sel_song = -1;
-    std::string sel_folder;            // reselected after a reload
-    bool dirty = false, busy = false, close_after = false, quit = false;
-    bool picking = false;              // a file dialog is open
-    std::deque<Job> jobs;
-    Stages stages;                     // the game's battle stages and monsters, for the stage editor
-    bool open_editor = false;          // open it once they are read
+    bool quit = false;
+    bool picking = false; // a file dialog is open
     std::deque<Dialog> dialogs;
     SDL_Cursor* busy_cursor = nullptr;
+    std::unique_ptr<StageWindow> stage;
 };
 Ui ui;
 
@@ -394,16 +180,12 @@ void append_log(const std::string& line) {
     ui.log_scroll = true;
 }
 
-void ask(std::string text, std::vector<std::string> buttons, std::function<void(int)> done = nullptr) {
+void ask(std::string text, std::vector<std::string> buttons, std::function<void(int)> done) {
     Dialog d;
     d.text = std::move(text);
     d.buttons = std::move(buttons);
     d.done = std::move(done);
     ui.dialogs.push_back(std::move(d));
-}
-
-void message(const std::string& text) {
-    ask(text, {"OK"});
 }
 
 void prompt(std::string label, bool with_stage, std::string value, std::function<void(const std::string&, int)> entered) {
@@ -417,348 +199,9 @@ void prompt(std::string label, bool with_stage, std::string value, std::function
     ui.dialogs.push_back(std::move(d));
 }
 
-fs::path ini_path() {
-    return ui.home / "dlcmaker.ini";
+SDL_Window* top_window() {
+    return ui.stage ? ui.stage->s.wnd : ui.main.wnd;
 }
-
-std::string setting(const char* key) {
-    auto ini = read_ini(ini_path());
-    auto it = ini.find(key);
-    return it == ini.end() ? "" : it->second;
-}
-
-void set_setting(const char* key, const std::string& value) {
-    auto ini = read_ini(ini_path());
-    ini[key] = value;
-    ini["workspace"] = strip(ui.workspace);
-    ini["game"] = strip(ui.game);
-    ini["save"] = strip(ui.save);
-    std::ofstream out(ini_path(), std::ios::binary);
-    out << "; theatrhythm-dlcmaker settings\n";
-    for (auto& [k, v] : ini)
-        out << k << "=" << v << "\n";
-}
-
-void store_settings() {
-    set_setting("workspace", strip(ui.workspace));
-}
-
-void start_next_job();
-
-// Queues `theatrhythm-dlcmaker <args>`; jobs run one at a time, and a reload follows edits and runs.
-void queue(JobKind kind, std::vector<std::string> args, std::string title = "") {
-    ui.jobs.push_back({kind, std::move(args), std::move(title)});
-    if (!ui.busy)
-        start_next_job();
-}
-
-// Reads the game's battle stages and monsters for the stage editor (once per game folder).
-void load_stages() {
-    std::string game = strip(ui.game);
-    if (game.empty() || ui.stages.loading || (ui.stages.game == game && !ui.stages.list.empty()))
-        return;
-    ui.stages.loading = true;
-    ui.stages.game = game;
-    queue(JobKind::Stages, {"stage-data", game});
-}
-
-void reload() {
-    std::string ws = strip(ui.workspace);
-    if (ws.empty())
-        return;
-    queue(JobKind::Info, {"info", ws});
-}
-
-void on_job_done(JobKind kind, long code, std::vector<std::string>& lines);
-void request_close();
-
-void start_next_job() {
-    if (ui.jobs.empty()) {
-        ui.busy = false;
-        if (ui.close_after)
-            ui.quit = true;
-        return;
-    }
-    Job job = ui.jobs.front();
-    ui.jobs.pop_front();
-    ui.busy = true;
-    if (!job.title.empty())
-        append_log("> " + job.title);
-    std::vector<std::string> cmd = {dlcmaker::exe_path().string()};
-    cmd.insert(cmd.end(), job.args.begin(), job.args.end());
-    JobKind kind = job.kind;
-    std::thread([cmd, kind, cwd = ui.root] {
-        auto lines = std::make_shared<std::vector<std::string>>();
-        long code = run(cmd, cwd, [&](const std::string& line) {
-            lines->push_back(line);
-            if (kind != JobKind::Info && !is_stage_record(line))
-                post([line] { append_log("  " + line); });
-        });
-        if (code == -1)
-            lines->push_back("cannot start " + cmd[0]);
-        post([kind, code, lines] { on_job_done(kind, code, *lines); });
-    }).detach();
-}
-
-// --- showing the model ---------------------------------------------------------------------------
-
-std::string dlc_text(const Dlc& d) {
-    std::vector<Record> all = d.issues;
-    for (const Song& s : d.songs)
-        all.insert(all.end(), s.issues.begin(), s.issues.end());
-    std::string name = d.r["name"].empty() ? fs::path(d.r["folder"]).filename().string() : d.r["name"];
-    return name + issue_suffix(all);
-}
-
-std::string song_text(const Song& s) {
-    std::string title = s.r["title"].empty() ? fs::path(s.r["folder"]).filename().string() : s.r["title"];
-    return title + "  · " + s.r["stage"] + issue_suffix(s.issues);
-}
-
-const Record* selected_record() {
-    if (ui.sel_dlc < 0 || ui.sel_dlc >= static_cast<int>(ui.model.dlcs.size()))
-        return nullptr;
-    const Dlc& d = ui.model.dlcs[static_cast<size_t>(ui.sel_dlc)];
-    if (ui.sel_song < 0)
-        return &d.r;
-    return ui.sel_song < static_cast<int>(d.songs.size()) ? &d.songs[static_cast<size_t>(ui.sel_song)].r : nullptr;
-}
-
-const Song* selected_song() {
-    if (ui.sel_dlc < 0 || ui.sel_song < 0 || !selected_record())
-        return nullptr;
-    return &ui.model.dlcs[static_cast<size_t>(ui.sel_dlc)].songs[static_cast<size_t>(ui.sel_song)];
-}
-
-bool field_visible(const Field& f) {
-    const Record* r = selected_record();
-    if (!r)
-        return false;
-    bool song = ui.sel_song >= 0;
-    bool in_dlc = f.spec >= std::begin(kDlcFields) && f.spec < std::end(kDlcFields);
-    if (song == in_dlc)
-        return false;
-    if (song && std::strcmp(f.spec->key, "thumbnail") == 0)
-        return (*r)["stage"] == "event";
-    if (song && std::strcmp(f.spec->key, "audio_from_video") == 0)
-        return (*r)["clone"].empty();
-    if (song && f.spec->kind == Kind::Editor)
-        return ((*r)["stage"] == "battle" || (*r)["stage"] == "field") && (*r)["clone"].empty();
-    return true;
-}
-
-std::string cue_of(const FieldSpec& spec, const Record& r) {
-    if (!spec.cue)
-        return "";
-    std::string cue = spec.cue;
-    if (cue.size() > 2 && cue.front() == '{' && cue.back() == '}')
-        cue = r[cue.substr(1, cue.size() - 2)];
-    if (cue.empty())
-        cue = "auto";
-    return cue;
-}
-
-// The text a File field shows: the file's name, or for charts which files hold them.
-std::string file_text(const FieldSpec& spec, const Record& r, const Song* song) {
-    if (std::strcmp(spec.key, "charts") == 0) {
-        std::string files;
-        if (song)
-            for (const Record& c : song->charts)
-                if (files.find(c["file"]) == std::string::npos)
-                    files += (files.empty() ? "" : ", ") + c["file"];
-        return files;
-    }
-    std::string v = r[spec.key];
-    return v.empty() ? "" : fs::path(v).filename().string();
-}
-
-Field* field(const char* key) {
-    for (Field& f : ui.fields)
-        if (std::strcmp(f.spec->key, key) == 0)
-            return &f;
-    return nullptr;
-}
-
-SongStage song_stage(const Record& r) {
-    return dlcmaker::song_stage(r, ui.stages);
-}
-
-void show_selection() {
-    const Record* r = selected_record();
-    const Song* song = selected_song();
-    if (!r)
-        ui.heading = ui.model.dlcs.empty() ? "No DLC yet: press New DLC... to start one." : "Select a DLC or a song.";
-    else if (song) {
-        ui.heading = "Song: " + song_text(*song);
-        if (!(*r)["clone"].empty())
-            ui.heading += "   (reuses game song " + (*r)["clone"] + ((*r)["stage"] == "event" ? "'s audio, charts and video)" : "'s audio and charts)");
-    } else {
-        std::string folder = fs::path((*r)["folder"]).filename().string();
-        ui.heading = "DLC: " + dlc_text(ui.model.dlcs[static_cast<size_t>(ui.sel_dlc)]);
-        if (folder != (*r)["name"])
-            ui.heading += "   (folder " + folder + ")";
-    }
-    for (Field& f : ui.fields) {
-        if (!field_visible(f))
-            continue;
-        if (f.spec->kind == Kind::Check) {
-            f.check = (*r)[f.spec->key] == "1";
-            continue;
-        }
-        if (f.spec->kind == Kind::Editor)
-            continue;
-        if (f.spec->kind == Kind::Stage) {
-            f.stage = 0;
-            for (int k = 0; k < static_cast<int>(std::size(kStages)); ++k)
-                if ((*r)["stage"] == kStages[k])
-                    f.stage = k;
-            continue;
-        }
-        std::string value = f.spec->kind == Kind::File ? file_text(*f.spec, *r, song) : (*r)[f.spec->key];
-        std::string cue = cue_of(*f.spec, *r);
-        if (std::string clone = (*r)["clone"]; song && !clone.empty()) { // a game song's parts, from the dump
-            if (std::strcmp(f.spec->key, "movie") == 0 && (*r)["stage"] != "event")
-                value = "", cue = "none: only event stages play one";
-            else if (std::strcmp(f.spec->key, "audio") == 0 || std::strcmp(f.spec->key, "movie") == 0 || std::strcmp(f.spec->key, "charts") == 0)
-                value = "", cue = "from game song " + clone;
-            else if (std::strcmp(f.spec->key, "length") == 0)
-                cue = "game song " + clone + "'s";
-        }
-        if (value.empty() && f.spec->kind == Kind::File && !(*r)["clone"].empty() && cue.rfind("from ", 0) == 0)
-            value = "(" + cue + ")"; // a clone's parts come from the game song; other empty fields stay empty
-        f.value = value;
-        f.cue = cue;
-    }
-    // Charts of the song; problems of the selection (all of them with nothing selected).
-    ui.chart_rows.clear();
-    if (song) {
-        for (const char* diff : {"basic", "expert", "ultimate", "supreme"}) {
-            const Record* c = nullptr;
-            for (const Record& x : song->charts)
-                if (x["difficulty"] == diff)
-                    c = &x;
-            std::vector<Record> own;
-            for (const Record& i : song->issues)
-                if (i["difficulty"] == diff)
-                    own.push_back(i);
-            std::string name = diff;
-            name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
-            if (!c) {
-                ui.chart_rows.push_back({name, "-", "-", "-", std::strcmp(diff, "supreme") == 0 ? "optional" : "missing", ""});
-                continue;
-            }
-            std::string probs = issue_summary(own);
-            if (probs.empty())
-                probs = !song->r["clone"].empty() ? "the game's own chart"
-                        : song->r["checked"] != "1" ? "press Check to check it against the audio" : "ok";
-            ui.chart_rows.push_back({name, (*c)["level"], (*c)["notes"], (*c)["bpm"], (*c)["file"], probs});
-        }
-    }
-    ui.problem_rows.clear();
-    std::vector<Record> shown;
-    if (song)
-        shown = song->issues;
-    else if (r) {
-        const Dlc& d = ui.model.dlcs[static_cast<size_t>(ui.sel_dlc)];
-        shown = d.issues;
-        for (const Song& s : d.songs)
-            shown.insert(shown.end(), s.issues.begin(), s.issues.end());
-    } else
-        shown = ui.model.issues;
-    // Errors first, then warnings, each in the order they were found.
-    std::stable_sort(shown.begin(), shown.end(), [](const Record& a, const Record& b) {
-        return (a["level"] == "error") > (b["level"] == "error");
-    });
-    for (const Record& i : shown) {
-        std::string where = i["where"]; // "DLC/Song [difficulty]": the song part is enough
-        if (size_t slash = where.find('/'); slash != std::string::npos && !i["song"].empty())
-            where = where.substr(slash + 1);
-        ui.problem_rows.push_back({i["level"] == "error" ? "Error" : "Warning", where, i["message"]});
-    }
-    if (shown.empty())
-        ui.problem_rows.push_back({"", "", r ? "No problems found." : ""});
-    ui.dirty = false;
-}
-
-void select_item(int dlc, int song) {
-    ui.sel_dlc = dlc;
-    ui.sel_song = song;
-    if (const Record* r = selected_record())
-        ui.sel_folder = (*r)["folder"];
-    show_selection();
-}
-
-void show_model() {
-    int select_dlc = -1, select_song = -1;
-    for (size_t i = 0; i < ui.model.dlcs.size(); ++i) {
-        const Dlc& d = ui.model.dlcs[i];
-        if (d.r["folder"] == ui.sel_folder)
-            select_dlc = static_cast<int>(i), select_song = -1;
-        for (size_t j = 0; j < d.songs.size(); ++j)
-            if (d.songs[j].r["folder"] == ui.sel_folder)
-                select_dlc = static_cast<int>(i), select_song = static_cast<int>(j);
-    }
-    if (select_dlc < 0 && ui.model.dlcs.size() == 1) // one DLC: start on it
-        select_dlc = 0;
-    ui.sel_dlc = ui.sel_song = -1;
-    if (select_dlc >= 0)
-        select_item(select_dlc, select_song);
-    else
-        show_selection();
-}
-
-// --- editing -------------------------------------------------------------------------------------
-
-// `dlcmaker set` arguments for the selection's edited fields.
-std::vector<std::string> set_args() {
-    const Record* r = selected_record();
-    if (!r)
-        return {};
-    std::vector<std::string> args = {"set", (*r)["folder"]};
-    for (const Field& f : ui.fields) {
-        if (!field_visible(f) || !f.spec->set || f.spec->kind == Kind::File)
-            continue;
-        std::string value;
-        if (f.spec->kind == Kind::Check)
-            value = f.check ? "true" : "false";
-        else if (f.spec->kind == Kind::Stage)
-            value = kStages[f.stage >= 0 && f.stage < static_cast<int>(std::size(kStages)) ? f.stage : 0];
-        else
-            value = strip(f.value);
-        args.push_back(std::string(f.spec->set) + "=" + value);
-    }
-    return args;
-}
-
-void save_edits() {
-    if (!ui.dirty)
-        return;
-    std::vector<std::string> args = set_args();
-    if (args.empty())
-        return;
-    ui.dirty = false;
-    queue(JobKind::Edit, args, "save " + fs::path(args[1]).filename().string());
-    reload();
-}
-
-// Unsaved edits before something else: `then` runs once they are saved or dropped, not when the
-// player stays.
-void settle_edits(const char* before, std::function<void()> then) {
-    if (!ui.dirty) {
-        then();
-        return;
-    }
-    ask(std::string("Save your changes ") + before + "?", {"Yes", "No", "Cancel"}, [then](int answer) {
-        if (answer != 0 && answer != 1)
-            return;
-        if (answer == 0)
-            save_edits();
-        ui.dirty = false;
-        then();
-    });
-}
-
-SDL_Window* top_window();
 
 // The desktop's file or folder picker; `then` gets the chosen path. Without a picker (no portal and
 // no zenity), the path is typed in.
@@ -773,7 +216,7 @@ void pick(bool folder, const std::string& title, const std::string& start, const
     auto* p = new Pick{std::move(then), title, start, folder, {}};
     int nfilters = 0;
     if (filter) {
-        p->filters[0] = {filter->name, filter->pattern};
+        p->filters[0] = {filter->name, filter->extensions};
         p->filters[1] = {"All files", "*"};
         nfilters = 2;
     }
@@ -810,122 +253,46 @@ void pick(bool folder, const std::string& title, const std::string& start, const
     SDL_DestroyProperties(props);
 }
 
-void choose_file(const Field& f) {
-    if (!selected_record())
-        return;
-    const FieldSpec* spec = f.spec;
-    settle_edits("first", [spec] {
-        const Record* r = selected_record();
-        if (!r)
-            return;
-        const Filter* filter = nullptr;
-        for (const Filter& x : kFilters)
-            if (std::strcmp(x.role, spec->set) == 0)
-                filter = &x;
-        std::string label = spec->label;
-        std::string title = "Choose the " + lower(label.substr(0, label.size() - 1));
-        std::string folder = (*r)["folder"];
-        pick(false, title, setting("last_file_folder"), filter, [folder, spec](const std::string& file) {
-            set_setting("last_file_folder", fs::path(file).parent_path().string());
-            queue(JobKind::Edit, {"add-file", folder, spec->set, file}, "add " + fs::path(file).filename().string());
-            reload();
-        });
-    });
+void free_pictures(StageWindow& w) {
+    for (auto& [id, tex] : w.pictures)
+        if (tex)
+            SDL_DestroyTexture(tex);
+    w.pictures.clear();
 }
 
-void new_dlc() {
-    std::string ws = strip(ui.workspace);
-    if (ws.empty()) {
-        message("Choose a project folder first (Browse...).");
-        return;
-    }
-    if (ui.model.single) {
-        message("This project folder is itself one DLC. To add another, choose the folder above it.");
-        return;
-    }
-    settle_edits("first", [ws] {
-        prompt("Name of the DLC (also its folder name and, at first, its series):", false, "", [ws](const std::string& name, int) {
-            ui.sel_folder = (fs::path(ws) / name).string();
-            queue(JobKind::Edit, {"new-dlc", ws, name}, "new DLC " + name);
-            reload();
-        });
-    });
-}
+void edit_stage(StageEditor e);
 
-void new_song() {
-    if (ui.sel_dlc < 0 && ui.model.dlcs.size() == 1)
-        ui.sel_dlc = 0;
-    if (ui.sel_dlc < 0) {
-        message("Select the DLC to add the song to.");
-        return;
+struct SdlWindow final : dlcmaker::app::Window {
+    void post(std::function<void()> fn) override { ::post(std::move(fn)); }
+    void log(const std::string& line) override { append_log(line); }
+    void clear_log() override { ui.log.clear(); }
+    void ask(const std::string& text, const std::vector<std::string>& buttons, std::function<void(int)> done) override {
+        ::ask(text, buttons, std::move(done));
     }
-    settle_edits("first", [] {
-        if (ui.sel_dlc < 0 || ui.sel_dlc >= static_cast<int>(ui.model.dlcs.size()))
-            return;
-        std::string dlc = ui.model.dlcs[static_cast<size_t>(ui.sel_dlc)].r["folder"];
-        prompt("Title of the song (also its folder name):", true, "", [dlc](const std::string& name, int stage) {
-            ui.sel_folder = (fs::path(dlc) / name).string();
-            queue(JobKind::Edit, {"new-song", dlc, name, kStages[stage == 1 ? 1 : 0]}, "new song " + name);
-            reload();
-        });
-    });
-}
-
-// check / build / install of the whole project.
-void run_command(std::string command) {
-    std::string ws = strip(ui.workspace);
-    if (ws.empty()) {
-        message("Choose a project folder first (Browse...).");
-        return;
+    void prompt(const std::string&, const std::string& label, bool with_stage, std::function<void(const std::string&, int)> entered) override {
+        ::prompt(label, with_stage, "", std::move(entered));
     }
-    settle_edits("first", [command, ws] {
-        std::vector<std::string> args = {command, ws};
-        if (!ui.dlc.empty())
-            args.insert(args.end(), {"--dlc", ui.dlc});
-        std::string game = strip(ui.game), save = strip(ui.save);
-        if (command != "check") {
-            if (game.empty()) {
-                message("Choose the game folder (your game dump): packs are built from its files.");
-                return;
-            }
-            args.insert(args.end(), {"--game", game});
-        }
-        auto go = [command, ws](std::vector<std::string> args) {
-            store_settings();
-            ui.log.clear();
-            queue(JobKind::Run, args, command + " " + ws);
-            reload();
-        };
-        if (command == "build") {
-            pick(true, "Export the packs into this folder", setting("build_folder"), nullptr, [args, go](const std::string& out) {
-                set_setting("build_folder", out);
-                std::vector<std::string> a = args;
-                a.insert(a.end(), {"--out", out});
-                go(a);
-            });
-            return;
-        }
-        if (command == "install") {
-            if (save.empty()) {
-                message("Choose the save folder: packs are installed into its addcont folder.");
-                return;
-            }
-            args.insert(args.end(), {"--user", save});
-        }
-        go(args);
-    });
-}
-
-void open_folder() {
-    const Record* r = selected_record();
-    std::string folder = r ? (*r)["folder"] : strip(ui.workspace);
-    if (!folder.empty() && !start_detached({"xdg-open", folder}))
-        message("Cannot open " + folder + " (xdg-open is missing).");
-}
+    void pick(bool folder, const std::string& title, const std::string& start, const Filter* filter,
+              std::function<void(const std::string&)> then) override {
+        ::pick(folder, title, start, filter, std::move(then));
+    }
+    void model_shown() override {}     // drawn from the maker each frame
+    void selection_shown() override {}
+    void state_changed() override {}
+    void stages_read() override {
+        if (ui.stage)
+            free_pictures(*ui.stage);
+    }
+    void edit_stage(StageEditor e) override { ::edit_stage(std::move(e)); }
+    void quit() override { ui.quit = true; }
+};
+SdlWindow win;
+Maker maker(win);
 
 // --- images --------------------------------------------------------------------------------------
 
-// `path` as RGBA pixels (png, jpg, bmp...; freed with stbi_image_free); null when it cannot be read.
+// `path` as RGBA pixels (png or jpg, the core's stb decoders; freed with stbi_image_free); null when it
+// cannot be read.
 unsigned char* load_rgba(const fs::path& path, int* w, int* h) {
     std::ifstream in(path, std::ios::binary);
     if (!in)
@@ -971,13 +338,8 @@ void draw_fitted(ImDrawList* dl, SDL_Texture* tex, int w, int h, ImVec2 a, ImVec
 
 // The selection's image for `p`, reloaded only when the file changed.
 void update_preview(Preview& p) {
-    const Record* r = selected_record();
-    std::string path = r && ui.sel_song < 0 ? (*r)[p.key] : "";
-    std::error_code ec;
-    std::string key;
-    if (!path.empty() && fs::is_regular_file(path, ec))
-        key = path + "|" + std::to_string(fs::file_size(path, ec)) + "|" +
-              std::to_string(static_cast<long long>(fs::last_write_time(path, ec).time_since_epoch().count()));
+    std::string path = maker.logo_file(p.key);
+    std::string key = dlcmaker::app::file_stamp(path);
     if (key == p.shown)
         return;
     p.shown = key;
@@ -1227,164 +589,56 @@ void draw_dialogs() {
 }
 
 // --- stage editor --------------------------------------------------------------------------------
-// A battle song's stage in a window of its own (A): the game stage it starts from (a series, then one
-// of its songs, or Random), its background (a series, then a background named after a song of that
-// series on it) and its enemy list, in a scrolling panel. Clicking a monster, + or Add wave opens the
-// monster picker (B), which widens the window to the right without moving A.
+// The core's StageEditor in a window of its own (A), its enemy list in a scrolling panel. Clicking a
+// monster, + or Add wave opens the monster picker (B), which widens the window to the right without
+// moving A.
 
 constexpr int kEdWidth = 880, kEdHeight = 620, kEdFieldHeight = 330, kSideWidth = 340, kWaveRow = 86, kTile = 92, kImage = 56, kCell = 84;
 
-struct Editor {
-    Surface s;
-    Record song;
-    int from = kDefaultStage;
-    std::string background, bg_series_name;
-    std::vector<Wave> waves;
-    bool field = false;                 // a field song: a background only, no enemies
-    int pick_wave = -1, pick_slot = -1; // the picker is open while pick_wave >= 0; pick_wave == waves: a new wave
-    int home_x = 0;                     // where A was when the picker opened
-    std::string search;
-    std::vector<int> shown;             // the picker's monsters, after the search
-    bool focus_search = false, grid_top = false, list_top = false;
-    bool finished = false, ok = false;
-};
-std::unique_ptr<Editor> g_ed;
-
-SDL_Window* top_window() {
-    return g_ed ? g_ed->s.wnd : ui.main.wnd;
-}
-
-// The stages the editor offers: battle stages, or field stages for a field song.
-const std::vector<GameStage>& ed_list() {
-    return g_ed->field ? ui.stages.fields : ui.stages.list;
-}
-
-const GameStage* ed_find(int number) {
-    return ui.stages.find(number, g_ed->field);
-}
-
-std::string monster_name(int id) {
-    auto it = ui.stages.monsters.find(id);
-    return it == ui.stages.monsters.end() ? "Monster " + std::to_string(id) : it->second.name;
-}
-
 SDL_Texture* monster_texture(int id, int* w, int* h) {
-    auto it = ui.stages.monsters.find(id);
-    if (it == ui.stages.monsters.end() || it->second.image.empty())
+    StageWindow& sw = *ui.stage;
+    auto it = maker.stages.monsters.find(id);
+    if (it == maker.stages.monsters.end() || it->second.image.empty())
         return nullptr;
-    if (!it->second.picture)
-        it->second.picture = load_texture(g_ed->s.ren, it->second.image);
+    auto [pic, fresh] = sw.pictures.try_emplace(id, nullptr);
+    if (fresh)
+        pic->second = load_texture(sw.s.ren, it->second.image);
     float fw = 0, fh = 0;
-    if (it->second.picture)
-        SDL_GetTextureSize(it->second.picture, &fw, &fh);
+    if (pic->second)
+        SDL_GetTextureSize(pic->second, &fw, &fh);
     *w = static_cast<int>(fw);
     *h = static_cast<int>(fh);
-    return it->second.picture;
-}
-
-bool ed_same() {
-    if (g_ed->field)
-        return g_ed->from == kDefaultField;
-    const GameStage* g = ed_find(g_ed->from);
-    return g && g->background == g_ed->background && g->waves == g_ed->waves;
-}
-
-// The background's series: the one shown if it has the background, else the stage's own, else the first.
-void ed_settle_bg_series() {
-    Editor& e = *g_ed;
-    const GameStage* g = ed_find(e.from);
-    std::string own = g ? g->series : "";
-    auto has = [&](const std::string& s) {
-        auto b = dlcmaker::series_backgrounds(ed_list(), s);
-        return std::any_of(b.begin(), b.end(), [&](auto& x) { return x.first == e.background; });
-    };
-    if (has(e.bg_series_name))
-        return;
-    e.bg_series_name = own;
-    if (!has(own))
-        for (const std::string& s : dlcmaker::stage_series(ed_list()))
-            if (has(s)) {
-                e.bg_series_name = s;
-                break;
-            }
-}
-
-void ed_filter() {
-    Editor& e = *g_ed;
-    std::string q = lower(strip(e.search));
-    e.shown.clear();
-    for (auto& [id, m] : ui.stages.monsters)
-        if (lower(m.name).find(q) != std::string::npos)
-            e.shown.push_back(id);
-    std::sort(e.shown.begin(), e.shown.end(),
-              [](int a, int b) { return natural_less(ui.stages.monsters[a].name, ui.stages.monsters[b].name); });
-    e.grid_top = true;
+    return pic->second;
 }
 
 // The window's width: A alone, or A and the picker. A stays where it is.
 void ed_resize(bool side) {
-    Editor& e = *g_ed;
+    StageWindow& sw = *ui.stage;
     int x = 0, y = 0, w = 0, h = 0;
-    SDL_GetWindowPosition(e.s.wnd, &x, &y);
-    SDL_GetWindowSize(e.s.wnd, &w, &h);
+    SDL_GetWindowPosition(sw.s.wnd, &x, &y);
+    SDL_GetWindowSize(sw.s.wnd, &w, &h);
     int nw = static_cast<int>(px(kEdWidth + (side ? kSideWidth : 0)));
-    int nx = side ? x : e.home_x;
+    int nx = side ? x : sw.home_x;
     if (side) {
-        e.home_x = x;
+        sw.home_x = x;
         SDL_Rect work;
-        if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(e.s.wnd), &work) && nx + nw > work.x + work.w)
+        if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(sw.s.wnd), &work) && nx + nw > work.x + work.w)
             nx = std::max(work.x, work.x + work.w - nw); // no room on the right: the screen's edge wins
     }
-    SDL_SetWindowSize(e.s.wnd, nw, h);
+    SDL_SetWindowSize(sw.s.wnd, nw, h);
     if (nx != x)
-        SDL_SetWindowPosition(e.s.wnd, nx, y);
+        SDL_SetWindowPosition(sw.s.wnd, nx, y);
 }
 
-void ed_pick(int wave, int slot) {
-    Editor& e = *g_ed;
-    bool open = e.pick_wave >= 0;
-    e.pick_wave = wave;
-    e.pick_slot = slot;
-    if (!open) {
-        e.search.clear();
-        ed_filter();
-        ed_resize(true);
+// After a change to the editor: the picker opened (`was` closed) widens the window, a closed one narrows it.
+void ed_changed(bool was) {
+    StageWindow& sw = *ui.stage;
+    bool now = sw.e.picking();
+    if (was != now) {
+        if (now)
+            sw.grid_top = true; // a fresh search
+        ed_resize(now);
     }
-    e.focus_search = true;
-}
-
-void ed_pick_close() {
-    Editor& e = *g_ed;
-    if (e.pick_wave < 0)
-        return;
-    e.pick_wave = e.pick_slot = -1;
-    ed_resize(false);
-}
-
-void ed_start(int number) {
-    Editor& e = *g_ed;
-    const GameStage* g = ed_find(number);
-    if (!g)
-        return;
-    e.from = number;
-    e.background = g->background;
-    e.bg_series_name = g->series;
-    e.waves = g->waves;
-    e.list_top = true;
-    ed_pick_close();
-    ed_settle_bg_series();
-}
-
-// A field takes its camera and sky from a game song too: the first one of the series shown on that background.
-void ed_field_from() {
-    Editor& e = *g_ed;
-    if (!e.field)
-        return;
-    for (const GameStage& s : ed_list())
-        if (s.series == e.bg_series_name && s.background == e.background) {
-            e.from = s.number;
-            return;
-        }
 }
 
 // A monster picture with its name under it, at screen position (x, y) in a w wide cell; `selected`:
@@ -1402,20 +656,21 @@ void draw_monster(ImDrawList* dl, int id, float x, float y, float w, bool select
         ImVec2 q = ImGui::CalcTextSize("?");
         dl->AddText(ImVec2(a.x + (is - q.x) / 2, a.y + (is - q.y) / 2), rgb(136, 136, 136), "?");
     }
-    std::string name = ellipsis(monster_name(id), w - 4);
+    std::string name = ellipsis(ui.stage->e.monster_name(id), w - 4);
     ImVec2 n = ImGui::CalcTextSize(name.c_str());
     dl->AddText(ImVec2(x + std::floor((w - n.x) / 2), b.y + px(3)), rgb(0, 0, 0), name.c_str());
 }
 
 // The enemy list: one row per wave, then Add wave.
 void ed_list_panel(float width, float height) {
-    Editor& e = *g_ed;
+    StageWindow& sw = *ui.stage;
+    StageEditor& e = sw.e;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_WindowBg));
     ImGui::BeginChild("##waves", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_AlwaysVerticalScrollbar);
     ImGui::PopStyleColor();
-    if (e.list_top) {
+    if (sw.list_top) {
         ImGui::SetScrollY(0);
-        e.list_top = false;
+        sw.list_top = false;
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
     enum class Act { None, Pick, Remove, Boss, Up, Delete } act = Act::None;
@@ -1489,38 +744,34 @@ void ed_list_panel(float width, float height) {
     ImGui::EndChild();
     if (act == Act::None)
         return;
-    if (act == Act::Pick) {
-        ed_pick(act_wave, act_slot);
-        return;
+    bool was = e.picking();
+    switch (act) {
+    case Act::Pick:
+        e.open_picker(act_wave, act_slot);
+        sw.focus_search = true;
+        break;
+    case Act::Remove: e.remove_monster(act_wave, act_slot); break;
+    case Act::Boss: e.toggle_boss(act_wave); break;
+    case Act::Up: e.move_up(act_wave); break;
+    case Act::Delete: e.remove_wave(act_wave); break;
+    case Act::None: break;
     }
-    auto& waves = e.waves;
-    size_t wv = static_cast<size_t>(act_wave);
-    if (act == Act::Remove) {
-        waves[wv].monsters.erase(waves[wv].monsters.begin() + act_slot);
-        if (waves[wv].monsters.empty())
-            waves.erase(waves.begin() + act_wave);
-    } else if (act == Act::Boss) {
-        waves[wv].boss = !waves[wv].boss;
-    } else if (act == Act::Up) {
-        std::swap(waves[wv], waves[wv - 1]);
-    } else if (act == Act::Delete) {
-        waves.erase(waves.begin() + act_wave);
-    }
-    ed_pick_close(); // the waves moved: what the picker was for may be gone
+    ed_changed(was);
 }
 
 // The monster picker's grid: every monster of the search, three to a row.
 void ed_grid_panel(float width, float height) {
-    Editor& e = *g_ed;
+    StageWindow& sw = *ui.stage;
+    const std::vector<int>& shown = sw.e.shown;
     ImGui::BeginChild("##grid", ImVec2(width, height), ImGuiChildFlags_Borders, ImGuiWindowFlags_AlwaysVerticalScrollbar);
-    if (e.grid_top) {
+    if (sw.grid_top) {
         ImGui::SetScrollY(0);
-        e.grid_top = false;
+        sw.grid_top = false;
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float cw = std::floor(ImGui::GetContentRegionAvail().x / 3), top = ImGui::GetScrollY(), view = ImGui::GetWindowHeight();
     int picked = -1;
-    for (size_t i = 0; i < e.shown.size(); ++i) {
+    for (size_t i = 0; i < shown.size(); ++i) {
         float x = static_cast<float>(i % 3) * cw, y = px(6) + static_cast<float>(i / 3) * px(kCell);
         ImGui::SetCursorPos(ImVec2(x, y));
         if (y + px(kCell) < top - px(kCell) || y > top + view + px(kCell)) // off screen: only its room
@@ -1528,15 +779,15 @@ void ed_grid_panel(float width, float height) {
         ImGui::PushID(static_cast<int>(i));
         ImVec2 o = ImGui::GetCursorScreenPos();
         if (ImGui::InvisibleButton("##m", ImVec2(cw, px(kCell))))
-            picked = e.shown[i];
+            picked = shown[i];
         if (ImGui::IsItemHovered())
             dl->AddRectFilled(o, ImVec2(o.x + cw, o.y + px(kCell)), rgb(229, 239, 251));
-        draw_monster(dl, e.shown[i], o.x, o.y + px(4), cw, false);
+        draw_monster(dl, shown[i], o.x, o.y + px(4), cw, false);
         ImGui::PopID();
     }
-    ImGui::SetCursorPos(ImVec2(0, px(6) + static_cast<float>((e.shown.size() + 2) / 3) * px(kCell)));
+    ImGui::SetCursorPos(ImVec2(0, px(6) + static_cast<float>((shown.size() + 2) / 3) * px(kCell)));
     ImGui::Dummy(ImVec2(1, 1));
-    if (e.shown.empty()) {
+    if (shown.empty()) {
         const char* note = "No monster by that name.";
         ImGui::SetCursorPos(ImVec2((ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(note).x) / 2, px(20)));
         ImGui::TextDisabled("%s", note);
@@ -1544,18 +795,20 @@ void ed_grid_panel(float width, float height) {
     ImGui::EndChild();
     if (picked < 0)
         return;
-    if (e.pick_wave >= static_cast<int>(e.waves.size()))
-        e.waves.push_back({false, {picked}});
-    else if (Wave& w = e.waves[static_cast<size_t>(e.pick_wave)]; e.pick_slot >= static_cast<int>(w.monsters.size()))
-        w.monsters.push_back(picked);
-    else
-        w.monsters[static_cast<size_t>(e.pick_slot)] = picked;
-    ed_pick_close();
+    sw.e.place(picked);
+    ed_changed(true);
+}
+
+template <class V, class X>
+int index_of(const V& v, const X& x) {
+    auto it = std::find(v.begin(), v.end(), x);
+    return it == v.end() ? 0 : static_cast<int>(it - v.begin());
 }
 
 void ed_frame() {
-    Editor& e = *g_ed;
-    begin_frame(e.s);
+    StageWindow& sw = *ui.stage;
+    StageEditor& e = sw.e;
+    begin_frame(sw.s);
     bool modal = !ui.dialogs.empty();
     ImGui::BeginDisabled(ui.picking);
     const float A = px(kEdWidth), H = ImGui::GetIO().DisplaySize.y, m = px(12), rh = ImGui::GetFrameHeight(), bh = px(28),
@@ -1564,65 +817,49 @@ void ed_frame() {
     float y1 = m, y2 = y1 + rh + px(10), x2 = m + lw + cw + gap, w2 = A - m - rb - gap - x2;
     if (e.field) // the background row first, Random on it, the preview under it
         y2 = y1;
-    std::vector<std::string> series = dlcmaker::stage_series(ed_list());
-    auto index = [](const auto& v, const auto& x) {
-        auto it = std::find(v.begin(), v.end(), x);
-        return it == v.end() ? 0 : static_cast<int>(it - v.begin());
-    };
-    const GameStage* g = ed_find(e.from);
-    std::string own = g ? g->series : "";
+    std::vector<std::string> series = e.series();
+    bool was = e.picking();
     if (!e.field) {
         text_at("Start from:", m, y1 + (rh - ImGui::GetTextLineHeight()) / 2);
         ImGui::SetCursorPos(ImVec2(m + lw, y1));
-        int si = index(series, own);
+        int si = index_of(series, e.own_series());
         if (combo("##series", series, si, cw)) {
-            for (const GameStage& s : ed_list())
-                if (s.series == series[static_cast<size_t>(si)]) {
-                    ed_start(s.number);
-                    break;
-                }
+            e.choose_series(si);
+            sw.list_top = true;
         }
         std::vector<std::string> titles;
         std::vector<int> numbers;
-        for (const GameStage& s : ed_list())
-            if (s.series == own) {
-                titles.push_back(s.title);
-                numbers.push_back(s.number);
-            }
+        for (auto& [number, title] : e.songs()) {
+            numbers.push_back(number);
+            titles.push_back(title);
+        }
         ImGui::SetCursorPos(ImVec2(x2, y1));
         if (ImGui::IsWindowAppearing())
             ImGui::SetKeyboardFocusHere();
-        int ti = index(numbers, e.from);
-        if (combo("##song", titles, ti, w2))
-            ed_start(numbers[static_cast<size_t>(ti)]);
+        int ti = index_of(numbers, e.from);
+        if (combo("##song", titles, ti, w2)) {
+            e.start(numbers[static_cast<size_t>(ti)]);
+            sw.list_top = true;
+        }
     }
     if (button_at("Random", A - m - rb, (e.field ? y2 : y1) - px(2), rb, bh)) {
-        static std::mt19937 rng{std::random_device{}()};
-        ed_start(ed_list()[std::uniform_int_distribution<size_t>(0, ed_list().size() - 1)(rng)].number);
+        e.random();
+        sw.list_top = true;
     }
     text_at("Background:", m, y2 + (rh - ImGui::GetTextLineHeight()) / 2);
     ImGui::SetCursorPos(ImVec2(m + lw, y2));
-    int bsi = index(series, e.bg_series_name);
-    if (combo("##bgseries", series, bsi, cw)) {
-        e.bg_series_name = series[static_cast<size_t>(bsi)];
-        auto b = dlcmaker::series_backgrounds(ed_list(), e.bg_series_name);
-        if (!b.empty())
-            e.background = b.front().first;
-        ed_field_from();
-        ed_settle_bg_series();
-    }
+    int bsi = index_of(series, e.bg_series);
+    if (combo("##bgseries", series, bsi, cw))
+        e.choose_bg_series(bsi);
     std::vector<std::string> names, ids;
-    for (auto& [id, title] : dlcmaker::series_backgrounds(ed_list(), e.bg_series_name)) {
+    for (auto& [id, title] : e.backgrounds()) {
         ids.push_back(id);
         names.push_back(title);
     }
     ImGui::SetCursorPos(ImVec2(x2, y2));
-    int bi = index(ids, e.background);
-    if (combo("##bg", names, bi, w2)) {
-        e.background = ids[static_cast<size_t>(bi)];
-        ed_field_from();
-        ed_settle_bg_series();
-    }
+    int bi = index_of(ids, e.background);
+    if (combo("##bg", names, bi, w2))
+        e.choose_background(ids[static_cast<size_t>(bi)]);
     float cy = y2 + rh + px(14), fy = H - m - bh, pw = px(220);
     // The background's box: its name (no pictures of backgrounds yet).
     {
@@ -1630,7 +867,7 @@ void ed_frame() {
         ImVec2 o = ImGui::GetCursorScreenPos(), size(e.field ? A - 2 * m : pw, e.field ? fy - px(10) - cy : px(150));
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddRect(o, ImVec2(o.x + size.x, o.y + size.y), rgb(160, 160, 160));
-        std::string text = dlcmaker::background_name(ed_list(), e.bg_series_name, e.background);
+        std::string text = e.background_name();
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + size.x - px(8));
         ImGui::SetCursorPos(ImVec2(m + px(4), cy + px(8)));
         ImGui::TextWrapped("%s", text.c_str());
@@ -1639,125 +876,86 @@ void ed_frame() {
         ImGui::TextDisabled("No picture of this background yet.");
         ImGui::PopTextWrapPos();
     }
+    ed_changed(was); // a new start closed the picker
     if (!e.field) {
         ImGui::SetCursorPos(ImVec2(m + pw + px(12), cy));
         ed_list_panel(A - m - (m + pw + px(12)), fy - px(10) - cy);
     }
-    if (button_at("Restore default", m, fy, px(120), bh, !ed_same()))
-        ed_start(e.field ? kDefaultField : e.from);
+    was = e.picking();
+    if (button_at("Restore default", m, fy, px(120), bh, !e.same())) {
+        e.restore();
+        sw.list_top = true;
+    }
     if (button_at("Cancel", A - m - 2 * rb - gap, fy, rb, bh))
-        e.finished = true;
+        sw.finished = true;
     if (button_at("Done", A - m - rb, fy, rb, bh))
-        e.ok = e.finished = true;
-    if (e.pick_wave >= 0) {
+        sw.ok = sw.finished = true;
+    if (e.picking()) {
         float S = px(kSideWidth), cb = px(80);
         ImVec2 o = ImGui::GetWindowPos();
         ImGui::GetWindowDrawList()->AddLine(ImVec2(o.x + A, o.y), ImVec2(o.x + A, o.y + H), rgb(160, 160, 160), 2);
         ImGui::SetCursorPos(ImVec2(A + m, m));
         ImGui::SetNextItemWidth(S - 2 * m - cb - gap);
-        if (e.focus_search) {
+        if (sw.focus_search) {
             ImGui::SetKeyboardFocusHere();
-            e.focus_search = false;
+            sw.focus_search = false;
         }
-        if (ImGui::InputTextWithHint("##search", "Search monsters", &e.search))
-            ed_filter();
+        if (ImGui::InputTextWithHint("##search", "Search monsters", &e.search)) {
+            e.filter();
+            sw.grid_top = true;
+        }
         if (button_at("Close", A + S - m - cb, m - px(2), cb, bh))
-            ed_pick_close();
+            e.close_picker();
         ImGui::SetCursorPos(ImVec2(A + m, m + rh + px(10)));
-        if (e.pick_wave >= 0)
+        if (e.picking())
             ed_grid_panel(S - 2 * m, H - m - (m + rh + px(10)));
     }
     // Esc closes the picker first, then the editor; Enter is Done.
     if (!modal && !ui.picking && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        if (e.pick_wave >= 0)
-            ed_pick_close();
+        if (e.picking())
+            e.close_picker();
         else
-            e.finished = true;
+            sw.finished = true;
     }
     if (!modal && !ui.picking && !ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
         (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)))
-        e.ok = e.finished = true;
+        sw.ok = sw.finished = true;
+    ed_changed(was);
     ImGui::EndDisabled();
     draw_dialogs();
-    end_frame(e.s);
+    end_frame(sw.s);
 }
 
 void close_stage_editor() {
-    Editor& e = *g_ed;
-    for (auto& [id, m] : ui.stages.monsters)
-        if (m.picture) {
-            SDL_DestroyTexture(m.picture);
-            m.picture = nullptr;
-        }
-    destroy_surface(e.s);
-    std::unique_ptr<Editor> done = std::move(g_ed);
+    std::unique_ptr<StageWindow> done = std::move(ui.stage);
+    free_pictures(*done);
+    destroy_surface(done->s);
     SDL_RaiseWindow(ui.main.wnd);
-    if (!done->ok)
-        return;
-    // song.json keeps the game stage it starts from, and the background and enemies only where they differ.
-    const GameStage* g = ui.stages.find(done->from, done->field);
-    bool own_bg = !done->field && (!g || done->background != g->background), own_waves = !done->field && (!g || done->waves != g->waves);
-    queue(JobKind::Edit,
-          {"set", done->song["folder"], "stage_from=" + std::to_string(done->from), "background=" + (own_bg ? done->background : ""),
-           "enemy_waves=" + (own_waves ? dlcmaker::waves_text<char>(done->waves) : ""), "enemies="},
-          "save the stage of " + fs::path(done->song["folder"]).filename().string());
-    reload();
+    maker.stage_closed(done->e, done->ok);
 }
 
-// Edits the selected battle or field song's stage; Done saves it to its song.json.
-void open_stage_editor() {
-    const Record* sel = selected_record();
-    if (!sel || ui.sel_song < 0 || g_ed)
-        return;
-    std::string game = strip(ui.game);
-    if ((ui.stages.list.empty() && ui.stages.fields.empty()) || ui.stages.game != game) {
-        if (game.empty()) {
-            message("Choose the game folder first: the stage editor shows the game's own stages and monsters.");
-            return;
-        }
-        ui.open_editor = true; // opens when they are read
-        load_stages();
+// The selected battle or field song's stage, in a window of its own; Done saves it to its song.json.
+void edit_stage(StageEditor e) {
+    auto sw = std::make_unique<StageWindow>();
+    sw->e = std::move(e);
+    SDL_Rect work = {0, 0, 1920, 1080};
+    SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(ui.main.wnd), &work);
+    int w = static_cast<int>(px(kEdWidth)), h = std::min(static_cast<int>(px(sw->e.field ? kEdFieldHeight : kEdHeight)), work.h - static_cast<int>(px(60)));
+    if (!make_surface(sw->s, sw->e.title().c_str(), w, h, 0)) {
+        maker.stage_closed(sw->e, false);
+        maker.message(std::string("Cannot open the stage editor's window (") + SDL_GetError() + ").");
         return;
     }
-    settle_edits("first", [] {
-        const Record* sel = selected_record();
-        if (!sel || ui.sel_song < 0 || g_ed)
-            return;
-        auto e = std::make_unique<Editor>();
-        e->song = *sel;
-        e->field = e->song["stage"] == "field";
-        g_ed = std::move(e);
-        Editor& ed = *g_ed;
-        if (ed_list().empty()) {
-            g_ed.reset();
-            message("No stages of this kind were found in the game folder.");
-            return;
-        }
-        SongStage s = song_stage(ed.song);
-        ed.from = ed_find(s.from) ? s.from : ed_list().front().number;
-        ed.background = s.background.empty() ? ed_find(ed.from)->background : s.background;
-        ed.waves = s.waves;
-        ed.bg_series_name = ed_find(ed.from)->series;
-        ed_settle_bg_series();
-        SDL_Rect work = {0, 0, 1920, 1080};
-        SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(ui.main.wnd), &work);
-        int w = static_cast<int>(px(kEdWidth)), h = std::min(static_cast<int>(px(ed.field ? kEdFieldHeight : kEdHeight)), work.h - static_cast<int>(px(60)));
-        std::string title = "Stage editor — " + (ed.song["title"].empty() ? fs::path(ed.song["folder"]).filename().string() : ed.song["title"]);
-        if (!make_surface(ed.s, title.c_str(), w, h, 0)) {
-            g_ed.reset();
-            message(std::string("Cannot open the stage editor's window (") + SDL_GetError() + ").");
-            return;
-        }
-        int ox = 0, oy = 0, ow = 0, oh = 0;
-        SDL_GetWindowPosition(ui.main.wnd, &ox, &oy);
-        SDL_GetWindowSize(ui.main.wnd, &ow, &oh);
-        SDL_SetWindowParent(ed.s.wnd, ui.main.wnd);
-        SDL_SetWindowModal(ed.s.wnd, true);
-        SDL_SetWindowPosition(ed.s.wnd, std::clamp(ox + (ow - w) / 2, work.x, std::max(work.x, work.x + work.w - w)),
-                              std::clamp(oy + (oh - h) / 2, work.y, std::max(work.y, work.y + work.h - h)));
-        SDL_ShowWindow(ed.s.wnd);
-        SDL_RaiseWindow(ed.s.wnd);
-    });
+    int ox = 0, oy = 0, ow = 0, oh = 0;
+    SDL_GetWindowPosition(ui.main.wnd, &ox, &oy);
+    SDL_GetWindowSize(ui.main.wnd, &ow, &oh);
+    SDL_SetWindowParent(sw->s.wnd, ui.main.wnd);
+    SDL_SetWindowModal(sw->s.wnd, true);
+    SDL_SetWindowPosition(sw->s.wnd, std::clamp(ox + (ow - w) / 2, work.x, std::max(work.x, work.x + work.w - w)),
+                          std::clamp(oy + (oh - h) / 2, work.y, std::max(work.y, work.y + work.h - h)));
+    SDL_ShowWindow(sw->s.wnd);
+    SDL_RaiseWindow(sw->s.wnd);
+    ui.stage = std::move(sw);
 }
 
 // --- the main window -----------------------------------------------------------------------------
@@ -1789,31 +987,34 @@ void table(const char* id, std::initializer_list<std::pair<const char*, float>> 
     ImGui::EndTable();
 }
 
-// A path box with its label and a Browse... button; true when a folder was typed (Enter) or picked.
-void folder_row(const char* label, std::string& value, const char* hint, const char* title, float y, float W, float lx,
-                std::function<void()> changed) {
+// A path box with its label and a Browse... button.
+void folder_row(const char* label, Folder which, std::string& value, const char* hint, float y, float W, float lx) {
     const float m = px(kMargin), bw = px(kButton), bh = px(28), rh = ImGui::GetFrameHeight();
     text_at(label, m, y + (rh - ImGui::GetTextLineHeight()) / 2);
     ImGui::SetCursorPos(ImVec2(m + lx, y));
     ImGui::SetNextItemWidth(W - 2 * m - lx - bw - px(kGap));
     ImGui::PushID(label);
     if (ImGui::InputTextWithHint("##path", hint, &value, ImGuiInputTextFlags_EnterReturnsTrue))
-        changed();
+        maker.folder_entered(which);
     if (ImGui::IsItemDeactivatedAfterEdit())
-        store_settings();
+        maker.store_settings();
     if (button_at("Browse...", W - m - bw, y - (bh - rh) / 2, bw, bh))
-        pick(true, title, strip(value), nullptr, [&value, changed](const std::string& folder) {
-            value = folder;
-            changed();
-        });
+        maker.browse(which);
     ImGui::PopID();
+}
+
+void open_folder() {
+    std::string folder = maker.folder_to_open();
+    if (!folder.empty() && !start_detached({"xdg-open", folder}))
+        maker.message("Cannot open " + folder + " (xdg-open is missing).");
 }
 
 void main_frame() {
     begin_frame(ui.main);
-    bool locked = ui.busy || ui.picking || g_ed != nullptr;
-    bool blocked = ui.picking || g_ed != nullptr || !ui.dialogs.empty(); // nothing behind a box or a picker takes input
-    ImGui::BeginDisabled(ui.picking || g_ed != nullptr);
+    bool editing = ui.stage != nullptr;
+    bool locked = maker.busy || ui.picking || editing;
+    bool blocked = ui.picking || editing || !ui.dialogs.empty(); // nothing behind a box or a picker takes input
+    ImGui::BeginDisabled(ui.picking || editing);
     ImGuiIO& io = ImGui::GetIO();
     const float W = io.DisplaySize.x, H = io.DisplaySize.y, m = px(kMargin), bh = px(28), rh = ImGui::GetFrameHeight(), gap = px(kGap);
     const float bw = std::max(px(kButton), ImGui::CalcTextSize("Export packs...").x + 2 * ImGui::GetStyle().FramePadding.x);
@@ -1825,60 +1026,43 @@ void main_frame() {
     float y = m;
     text_at("Project folder:", m, y + (rh - ImGui::GetTextLineHeight()) / 2);
     float bx = W - m - bw;
-    ImGui::BeginDisabled(ui.busy);
+    ImGui::BeginDisabled(maker.busy);
     if (button_at("Open folder", bx, y - by_off, bw, bh))
         open_folder();
     if (button_at("Reload", bx -= bw + gap, y - by_off, bw, bh))
-        settle_edits("first", [] {
-            store_settings();
-            reload();
-        });
+        maker.reload_asked();
     if (button_at("Browse...", bx -= bw + gap, y - by_off, bw, bh))
-        settle_edits("first", [] {
-            pick(true, "Select the project folder (DLC folders, or one DLC)", strip(ui.workspace), nullptr, [](const std::string& folder) {
-                ui.workspace = folder;
-                ui.sel_folder.clear();
-                store_settings();
-                reload();
-            });
-        });
+        maker.browse(Folder::Workspace);
     ImGui::SetCursorPos(ImVec2(m + lx, y));
     ImGui::SetNextItemWidth(bx - gap - m - lx);
-    if (ImGui::InputTextWithHint("##workspace", "a folder of DLC folders, or one DLC folder", &ui.workspace,
+    if (ImGui::InputTextWithHint("##workspace", "a folder of DLC folders, or one DLC folder", &maker.workspace,
                                  ImGuiInputTextFlags_EnterReturnsTrue)) // Enter in the project folder reloads
-        settle_edits("first", [] {
-            store_settings();
-            reload();
-        });
+        maker.folder_entered(Folder::Workspace);
     ImGui::EndDisabled();
 
     // Bottom: buttons, the game and save folders, then the problems and the log.
     float fb = H - m - bh;
-    ImGui::BeginDisabled(ui.busy);
+    ImGui::BeginDisabled(maker.busy);
     if (button_at("Check", W - m - 4 * bw - 3 * gap, fb, bw, bh))
-        run_command("check");
+        maker.run_command("check");
     if (button_at("Export packs...", W - m - 3 * bw - 2 * gap, fb, bw, bh))
-        run_command("build");
+        maker.run_command("build");
     if (button_at("Install", W - m - 2 * bw - gap, fb, bw, bh))
-        run_command("install");
+        maker.run_command("install");
     if (button_at("Exit", W - m - bw, fb, bw, bh))
-        request_close();
+        maker.request_close();
     float sy = fb - px(10) - rh, gy = sy - gap - rh;
-    folder_row("Game folder:", ui.game, "your game dump (needed to build)", "Select the game folder (the one with eboot.bin)", gy, W, lx, [] {
-        store_settings();
-        load_stages();
-    });
-    folder_row("Save folder:", ui.save, "the game's save folder (Install puts packs in its addcont folder)", "Select the save folder", sy, W,
-               lx, [] { store_settings(); });
+    folder_row("Game folder:", Folder::Game, maker.game, "your game dump (needed to build)", gy, W, lx);
+    folder_row("Save folder:", Folder::Save, maker.save, "the game's save folder (Install puts packs in its addcont folder)", sy, W, lx);
     ImGui::EndDisabled();
     // The problems and the log are kBottom high, less what a song's charts need to show all four rows (down
     // to half of that) under the selection's fields.
     float top = y + bh + px(10), label_h = ImGui::GetTextLineHeightWithSpacing() + px(6), bottom = px(kBottom);
-    if (selected_song()) {
+    if (maker.selected_song()) {
         int rows[2] = {0, 0};
-        for (const Field& f : ui.fields)
-            if (field_visible(f))
-                ++rows[f.spec->kind == Kind::File || f.spec->kind == Kind::Check || f.spec->kind == Kind::Editor];
+        for (const Field& f : maker.fields)
+            if (maker.visible(f))
+                ++rows[dlcmaker::app::file_row(f.spec->kind)];
         float fields_end = top + px(28) + static_cast<float>((rows[0] + 1) / 2 + (rows[1] + 1) / 2) * (rh + gap) + px(8) + px(4);
         float need = 5 * (ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().CellPadding.y) + px(6);
         float room = gy - px(12) - px(kBottom) - label_h - fields_end;
@@ -1887,7 +1071,7 @@ void main_frame() {
     float ly = gy - px(12) - bottom, half = std::floor((W - 3 * m) * 3 / 5);
     text_at("Problems:", m, ly - ImGui::GetTextLineHeightWithSpacing());
     ImGui::SetCursorPos(ImVec2(m, ly));
-    table("##problems", {{"Type", 64}, {"Location", 170}, {"Description", 0}}, ui.problem_rows, ImVec2(half, bottom));
+    table("##problems", {{"Type", 64}, {"Location", 170}, {"Description", 0}}, maker.problem_rows, ImVec2(half, bottom));
     text_at("Log:", 2 * m + half, ly - ImGui::GetTextLineHeightWithSpacing());
     ImGui::SetCursorPos(ImVec2(2 * m + half, ly));
     ImGui::BeginChild("##log", ImVec2(W - 3 * m - half, bottom), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
@@ -1907,67 +1091,66 @@ void main_frame() {
     float mid_bottom = ly - label_h;
     float tw = px(kTreeWidth);
     ImGui::SetCursorPos(ImVec2(m, top));
-    ImGui::BeginDisabled(ui.busy);
+    ImGui::BeginDisabled(maker.busy);
     ImGui::BeginChild("##tree", ImVec2(tw, mid_bottom - top - bh - gap), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
     int click_dlc = -2, click_song = -2;
-    for (size_t i = 0; i < ui.model.dlcs.size(); ++i) {
-        const Dlc& d = ui.model.dlcs[i];
+    for (size_t i = 0; i < maker.model.dlcs.size(); ++i) {
+        const Dlc& d = maker.model.dlcs[i];
         ImGuiTreeNodeFlags f = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
-        if (ui.sel_dlc == static_cast<int>(i) && ui.sel_song < 0)
+        if (maker.sel_dlc == static_cast<int>(i) && maker.sel_song < 0)
             f |= ImGuiTreeNodeFlags_Selected;
-        bool open = ImGui::TreeNodeEx((dlc_text(d) + "###dlc" + d.r["folder"]).c_str(), f);
+        bool open = ImGui::TreeNodeEx((dlcmaker::app::dlc_text(d) + "###dlc" + d.r["folder"]).c_str(), f);
         if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
             click_dlc = static_cast<int>(i), click_song = -1;
         if (!open)
             continue;
         for (size_t j = 0; j < d.songs.size(); ++j) {
             ImGuiTreeNodeFlags sf = ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth;
-            if (ui.sel_dlc == static_cast<int>(i) && ui.sel_song == static_cast<int>(j))
+            if (maker.sel_dlc == static_cast<int>(i) && maker.sel_song == static_cast<int>(j))
                 sf |= ImGuiTreeNodeFlags_Selected;
-            ImGui::TreeNodeEx((song_text(d.songs[j]) + "###song" + d.songs[j].r["folder"]).c_str(), sf);
+            ImGui::TreeNodeEx((dlcmaker::app::song_text(d.songs[j]) + "###song" + d.songs[j].r["folder"]).c_str(), sf);
             if (ImGui::IsItemClicked())
                 click_dlc = static_cast<int>(i), click_song = static_cast<int>(j);
         }
         ImGui::TreePop();
     }
     ImGui::EndChild();
-    if (click_dlc >= 0 && (click_dlc != ui.sel_dlc || click_song != ui.sel_song))
-        settle_edits("before switching", [click_dlc, click_song] {
-            if (click_dlc < static_cast<int>(ui.model.dlcs.size()))
-                select_item(click_dlc, click_song);
+    if (click_dlc >= 0 && (click_dlc != maker.sel_dlc || click_song != maker.sel_song))
+        maker.settle("before switching", [click_dlc, click_song] {
+            if (click_dlc < static_cast<int>(maker.model.dlcs.size()))
+                maker.select(click_dlc, click_song);
         });
     if (button_at("New DLC...", m, mid_bottom - bh, std::floor((tw - gap) / 2), bh))
-        new_dlc();
+        maker.new_dlc();
     if (button_at("New song...", m + std::floor((tw + gap) / 2), mid_bottom - bh, tw - std::floor((tw + gap) / 2), bh))
-        new_song();
+        maker.new_song();
     ImGui::EndDisabled();
 
     float rx = m + tw + m, rw = W - rx - m;
     {
         ImGui::SetCursorPos(ImVec2(rx, top));
         ImVec2 o = ImGui::GetCursorScreenPos();
-        std::string heading = ellipsis(ui.heading, rw - bw - gap);
+        std::string heading = ellipsis(maker.heading, rw - bw - gap);
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddText(o, ImGui::GetColorU32(ImGuiCol_Text), heading.c_str());
         dl->AddText(ImVec2(o.x + 1, o.y), ImGui::GetColorU32(ImGuiCol_Text), heading.c_str()); // bold
     }
     float lw = px(kLabel);
-    for (const Field& f : ui.fields)
+    for (const Field& f : maker.fields)
         lw = std::max(lw, ImGui::CalcTextSize(f.spec->label).x + px(8));
     float fy = top + px(28), col = std::floor((rw - px(16)) / 2), cb = px(80);
-    int i = 0;
-    const Record* r = selected_record();
-    bool from_video = false;
-    if (Field* box = field("audio_from_video"); box && r && ui.sel_song >= 0 && (*r)["clone"].empty())
-        from_video = box->check;
-    ImGui::BeginDisabled(ui.busy);
-    bool save_pressed = button_at("Save", rx + rw - bw, top - px(4), bw, bh, ui.dirty);
-    for (Kind pass : {Kind::Text, Kind::File}) { // values in two columns, then files in two columns
-        i = 0;
-        for (size_t k = 0; k < ui.fields.size(); ++k) {
-            Field& f = ui.fields[k];
-            bool file = f.spec->kind == Kind::File || f.spec->kind == Kind::Check || f.spec->kind == Kind::Editor;
-            if (!field_visible(f) || file != (pass == Kind::File))
+    bool from_video = maker.audio_from_video();
+    ImGui::BeginDisabled(maker.busy);
+    bool save_pressed = button_at("Save", rx + rw - bw, top - px(4), bw, bh, maker.dirty);
+    bool edited = false;
+    const Field* chosen = nullptr; // a Choose... button
+    bool editor = false;           // the Stage editor... button
+    for (bool files : {false, true}) { // values in two columns, then files in two columns
+        int i = 0;
+        for (size_t k = 0; k < maker.fields.size(); ++k) {
+            Field& f = maker.fields[k];
+            bool file = dlcmaker::app::file_row(f.spec->kind);
+            if (!maker.visible(f) || file != files)
                 continue;
             ImGui::PushID(static_cast<int>(k));
             float x = rx + static_cast<float>(i % 2) * (col + px(16)), row = fy + static_cast<float>(i / 2) * (rh + gap);
@@ -1975,12 +1158,11 @@ void main_frame() {
             ImGui::SetCursorPos(ImVec2(x + lw, row));
             if (f.spec->kind == Kind::Editor) { // the button alone
                 if (button_at("Stage editor...", x + lw, row - px(1), px(110), rh + px(2)))
-                    open_stage_editor();
+                    editor = true;
             } else if (f.spec->kind == Kind::Check) {
-                bool movie = r && !(*r)["movie"].empty();
-                ImGui::BeginDisabled(!(f.check || movie)); // the box needs a video to tick
+                ImGui::BeginDisabled(!maker.can_tick_audio_box()); // the box needs a video to tick
                 if (ImGui::Checkbox(f.spec->cue, &f.check))
-                    ui.dirty = true;
+                    edited = true;
                 ImGui::EndDisabled();
             } else if (file) {
                 bool audio_off = std::strcmp(f.spec->key, "audio") == 0 && from_video; // greyed out while the video's is used
@@ -1988,12 +1170,12 @@ void main_frame() {
                 ImGui::SetNextItemWidth(col - lw - cb - gap);
                 ImGui::InputTextWithHint("##v", f.cue.c_str(), &f.value, ImGuiInputTextFlags_ReadOnly);
                 if (button_at("Choose...", x + col - cb, row - px(1), cb, rh + px(2)))
-                    choose_file(f);
+                    chosen = &f;
                 ImGui::EndDisabled();
             } else if (f.spec->kind == Kind::Stage) {
                 std::vector<std::string> names(std::begin(kStageNames), std::end(kStageNames));
                 if (combo("##v", names, f.stage, col - lw))
-                    ui.dirty = true;
+                    edited = true;
             } else {
                 ImGui::SetNextItemWidth(col - lw);
                 bool read_only = f.spec->kind == Kind::ReadOnly;
@@ -2003,16 +1185,16 @@ void main_frame() {
                                              read_only ? ImGuiInputTextFlags_ReadOnly : ImGuiInputTextFlags_EnterReturnsTrue))
                     save_pressed = true; // Enter in a field saves
                 if (!read_only && ImGui::IsItemEdited())
-                    ui.dirty = true;
+                    edited = true;
                 if (read_only)
                     ImGui::PopStyleColor();
             }
             ImGui::PopID();
             ++i;
         }
-        fy += static_cast<float>((i + 1) / 2) * (rh + gap) + (pass == Kind::Text ? px(8) : 0);
+        fy += static_cast<float>((i + 1) / 2) * (rh + gap) + (files ? 0 : px(8));
     }
-    bool dlc = r && ui.sel_song < 0;
+    bool dlc = maker.selected_record() && maker.sel_song < 0;
     if (dlc) { // each logo under its field
         float ph = std::clamp(mid_bottom - fy - px(4), px(60), px(260));
         for (int k = 0; k < 2; ++k) {
@@ -2038,18 +1220,25 @@ void main_frame() {
     }
     ImGui::EndDisabled();
     fy += px(4);
-    if (selected_song()) {
+    if (maker.selected_song()) {
         ImGui::SetCursorPos(ImVec2(rx, fy));
-        table("##charts", {{"Difficulty", 90}, {"Level", 50}, {"Notes", 60}, {"BPM", 60}, {"File", 120}, {"Check", 0}}, ui.chart_rows,
+        table("##charts", {{"Difficulty", 90}, {"Level", 50}, {"Notes", 60}, {"BPM", 60}, {"File", 120}, {"Check", 0}}, maker.chart_rows,
               ImVec2(rw, std::max(px(60), mid_bottom - fy)));
     }
-    if (save_pressed && !locked)
-        save_edits();
     ImGui::EndDisabled();
-    if (!g_ed)
+    // What was pressed, once the frame's widgets are drawn: each may show the selection again.
+    if (edited)
+        maker.edited();
+    if (save_pressed && !locked)
+        maker.save_edits();
+    if (chosen)
+        maker.choose_file(*chosen);
+    if (editor)
+        maker.open_stage_editor();
+    if (!editing)
         draw_dialogs();
     // The busy cursor over the window while a job runs.
-    if (ui.busy && !blocked) {
+    if (maker.busy && !blocked) {
         io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
         SDL_SetCursor(ui.busy_cursor);
     } else if (io.ConfigFlags & ImGuiConfigFlags_NoMouseCursorChange) {
@@ -2058,109 +1247,8 @@ void main_frame() {
     end_frame(ui.main);
 }
 
-void on_job_done(JobKind kind, long code, std::vector<std::string>& lines) {
-    if (kind == JobKind::Info) {
-        if (code != 0) {
-            append_log("Could not read the project folder:");
-            for (const std::string& l : lines)
-                append_log("  " + l);
-        } else {
-            if (const Record* r = selected_record(); r && ui.sel_folder.empty())
-                ui.sel_folder = (*r)["folder"];
-            ui.model = dlcmaker::parse_model<char, int>(lines);
-            show_model();
-        }
-    } else if (kind == JobKind::Edit && code != 0) {
-        // The edit's output is in the log; drop what was queued after it, but still reload.
-        ui.jobs.clear();
-        ui.jobs.push_back({JobKind::Info, {"info", strip(ui.workspace)}, ""});
-        message(lines.empty() ? "That did not work." : lines.back());
-    } else if (kind == JobKind::Run) {
-        append_log(code == 0 ? "Done." : "Stopped with problems (see above and the Problems list).");
-    } else if (kind == JobKind::Stages) {
-        ui.stages.loading = false;
-        if (code != 0) {
-            ui.stages.game.clear();
-            ui.open_editor = false;
-            append_log("Could not read the game's stages:");
-            for (const std::string& l : lines)
-                if (!is_stage_record(l))
-                    append_log("  " + l);
-        } else {
-            dlcmaker::parse_stages(ui.stages, lines);
-            if (ui.open_editor)
-                post(open_stage_editor);
-            ui.open_editor = false;
-        }
-    }
-    start_next_job();
-}
-
-void request_close() {
-    if (ui.dirty) {
-        ask("Save your changes before closing?", {"Yes", "No", "Cancel"}, [](int answer) {
-            if (answer == 0) {
-                save_edits();
-                ui.close_after = true;
-            } else if (answer == 1) {
-                ui.dirty = false;
-                request_close();
-            }
-        });
-        return;
-    }
-    if (ui.busy) {
-        ask("A job is still running. Close anyway? (It keeps running in the background.)", {"Yes", "No"}, [](int answer) {
-            if (answer == 0) {
-                store_settings();
-                ui.quit = true;
-            }
-        });
-        return;
-    }
-    store_settings();
-    ui.quit = true;
-}
-
-void create_controls() {
-    for (const FieldSpec& s : kDlcFields)
-        ui.fields.push_back({&s, "", "", false, 0});
-    for (const FieldSpec& s : kSongFields)
-        ui.fields.push_back({&s, "", "", false, 0});
-    // Settings: dlcmaker.ini, else the release's paths.ini (the folders theatrhythm-setup chose).
-    auto ini = read_ini(ini_path());
-    std::map<std::string, std::string> paths;
-    for (fs::path p = ui.home; !p.empty(); p = p.parent_path()) {
-        std::error_code ec;
-        if (fs::is_regular_file(p / "paths.ini", ec)) {
-            paths = read_ini(p / "paths.ini");
-            for (auto& [k, v] : paths)
-                if (!v.empty() && fs::path(v).is_relative())
-                    v = (p / v).lexically_normal().string();
-            break;
-        }
-        if (p == p.parent_path())
-            break;
-    }
-    auto value = [&](const char* key) { return !ini[key].empty() ? ini[key] : paths[key]; };
-    ui.workspace = ini["workspace"];
-    ui.game = value("game");
-    ui.save = value("save");
-    ui.dlc = paths["dlc"];
-    show_selection();
-
-    // A release ships ffmpeg next to this program (the commands look there and on PATH themselves).
-    if (access((ui.root / "ffmpeg").c_str(), X_OK) == 0 && !std::getenv("THEATRHYTHM_FFMPEG"))
-        setenv("THEATRHYTHM_FFMPEG", (ui.root / "ffmpeg").c_str(), 1);
-    if (ini["workspace"].empty())
-        append_log("Choose a project folder (Browse...), or make an empty one and press New DLC...");
-    else
-        reload();
-    load_stages();
-}
-
 void set_icon(SDL_Window* wnd) {
-    for (const fs::path& png : {ui.root / "theatrhythm-fbl.png", ui.root.parent_path() / "theatrhythm-fbl.png"}) {
+    for (const fs::path& png : {maker.root / "theatrhythm-dlcmaker.png", maker.root.parent_path() / "theatrhythm-fbl.png"}) {
         int w = 0, h = 0;
         unsigned char* pixels = load_rgba(png, &w, &h);
         if (!pixels)
@@ -2183,9 +1271,11 @@ int main(int argc, char** argv) {
         return dlcmaker::cli_main(args);
     // The release is an AppImage (tools/package.py --dlcmaker): it runs from a read-only mount, so its
     // settings and the game release's paths.ini are looked for beside the AppImage file itself.
-    ui.root = exe_folder();
+    maker.root = dlcmaker::exe_path().parent_path();
+    if (maker.root.empty())
+        maker.root = fs::current_path();
     const char* appimage = std::getenv("APPIMAGE");
-    ui.home = appimage && *appimage ? fs::path(appimage).parent_path() : ui.root;
+    maker.home = appimage && *appimage ? fs::path(appimage).parent_path() : maker.root;
     SDL_SetAppMetadata(kTitle, nullptr, "theatrhythm-dlcmaker");
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "theatrhythm-dlcmaker: no display (%s)\n", SDL_GetError());
@@ -2207,7 +1297,11 @@ int main(int argc, char** argv) {
     set_icon(ui.main.wnd);
     ui.busy_cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_PROGRESS);
     ImGui::SetCurrentContext(ui.main.ctx);
-    create_controls();
+    maker.load_settings();
+    // A release ships ffmpeg next to this program (the commands look there and on PATH themselves).
+    if (access((maker.root / "ffmpeg").c_str(), X_OK) == 0 && !std::getenv("THEATRHYTHM_FFMPEG"))
+        setenv("THEATRHYTHM_FFMPEG", (maker.root / "ffmpeg").c_str(), 1);
+    maker.begin();
     SDL_ShowWindow(ui.main.wnd);
 
     int frames = 3; // ImGui settles hover and popups over a few frames after each event
@@ -2219,24 +1313,24 @@ int main(int argc, char** argv) {
             if (e.type == g_wake) {
                 // run_posted below
             } else if (e.type == SDL_EVENT_QUIT) {
-                if (!g_ed)
-                    request_close();
+                if (!ui.stage)
+                    maker.request_close();
             } else if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
-                if (g_ed && e.window.windowID == SDL_GetWindowID(g_ed->s.wnd))
-                    g_ed->finished = true;
-                else if (!g_ed)
-                    request_close();
+                if (ui.stage && e.window.windowID == SDL_GetWindowID(ui.stage->s.wnd))
+                    ui.stage->finished = true;
+                else if (!ui.stage)
+                    maker.request_close();
             } else {
                 SDL_WindowID id = 0;
                 if (SDL_Window* ew = SDL_GetWindowFromEvent(&e))
                     id = SDL_GetWindowID(ew);
-                if (g_ed && id == SDL_GetWindowID(g_ed->s.wnd)) {
-                    ImGui::SetCurrentContext(g_ed->s.ctx);
+                if (ui.stage && id == SDL_GetWindowID(ui.stage->s.wnd)) {
+                    ImGui::SetCurrentContext(ui.stage->s.ctx);
                     ImGui_ImplSDL3_ProcessEvent(&e);
                 } else {
                     // The main window takes no input while the stage editor is open (it is modal).
                     bool input = (e.type >= SDL_EVENT_KEY_DOWN && e.type < SDL_EVENT_JOYSTICK_AXIS_MOTION);
-                    if (!(g_ed && input)) {
+                    if (!(ui.stage && input)) {
                         ImGui::SetCurrentContext(ui.main.ctx);
                         ImGui_ImplSDL3_ProcessEvent(&e);
                     }
@@ -2246,15 +1340,15 @@ int main(int argc, char** argv) {
         }
         run_posted();
         main_frame();
-        if (g_ed) {
+        if (ui.stage) {
             ed_frame();
-            if (g_ed->finished && ui.dialogs.empty())
+            if (ui.stage->finished && ui.dialogs.empty())
                 close_stage_editor();
         }
         --frames;
     }
-    if (g_ed) {
-        g_ed->ok = false;
+    if (ui.stage) {
+        ui.stage->ok = false;
         close_stage_editor();
     }
     for (Preview& p : ui.previews)

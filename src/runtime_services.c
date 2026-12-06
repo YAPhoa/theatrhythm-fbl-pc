@@ -767,8 +767,8 @@ static ABI int32_t keyboard_info(uint32_t resource,void *info) { (void)resource;
 /* ---- Trophies: unlocks are kept on disk and reported back to the game ----
  * The count of trophies and their icons (TROP000.PNG, TROP001.PNG...) come from the game's
  * own sce_sys/trophy/trophy00.trp. The unlocked set is saved in <user dir>/trophies.dat
- * (user dir: THEATRHYTHM_USER_DIR, or "user"). Names for the unlock notice come from an optional,
- * hand-made <user dir>/trophy_names.txt.
+ * (user dir: THEATRHYTHM_USER_DIR, or "user"). The card's name is a line of an optional, hand-made
+ * <user dir>/trophy_names.txt, else the feat that earned it (runtime_trophy_feat.c).
  * Without the TRP (some dumps lack it) the count is still the game's 42 (ids 0-41): with a count of
  * 0 the game reads every trophy as locked and awards each trophy feat again once per launch. */
 #define TROPHY_MAX 128
@@ -791,10 +791,18 @@ static const char *trophy_state_path(void) {
     return path;
 }
 static uint32_t trp_be32(const unsigned char *p) { return (uint32_t)p[0]<<24|(uint32_t)p[1]<<16|(uint32_t)p[2]<<8|p[3]; }
+/* Writes the unlocked set to trophies.dat.tmp, then moves it over trophies.dat: a crash or a full
+ * disk keeps the last complete file. */
 static void trophy_save(void) {
-    FILE *f=fopen(trophy_state_path(),"wb");
-    if (!f) { printf("Runtime: trophies: cannot write %s\n",trophy_state_path()); return; }
-    fwrite(trophy_flags,sizeof(trophy_flags),1,f); fclose(f);
+    char temp[520];
+    snprintf(temp,sizeof(temp),"%s.tmp",trophy_state_path());
+    FILE *f=fopen(temp,"wb");
+    int ok=f && fwrite(trophy_flags,sizeof(trophy_flags),1,f)==1;
+    if (f && fclose(f)) ok=0;
+    if (!ok || runtime_replace_file(temp,trophy_state_path())) {
+        printf("Runtime: trophies: cannot write %s\n",trophy_state_path());
+        remove(temp);
+    }
 }
 /* The whole trophy00.trp stays in memory (about 3 MB): trophy_icon() finds the PNG of a trophy. */
 static int trophy_ids[TROPHY_MAX]; /* ids of the icons in the TRP, ascending */
@@ -828,6 +836,16 @@ static int trophy_icon(int32_t id,const unsigned char **png,uint64_t *size) {
  * optional), # starts a comment. */
 static char trophy_names[TROPHY_MAX][64];
 static char trophy_details[TROPHY_MAX][160];
+/* The feat that earned each trophy, named in the game's language as it unlocks (runtime_trophy_feat.c). */
+static char trophy_feats[TROPHY_MAX][160];
+static char trophy_language[16]; /* the game's, as of the last feat named ("" = English) */
+void runtime_trophy_feat_name(int32_t trophy, const char *name, const char *language) {
+    if (trophy<0 || trophy>=TROPHY_MAX || !name) return;
+    pthread_mutex_lock(&lock);
+    snprintf(trophy_feats[trophy],sizeof(trophy_feats[trophy]),"%s",name);
+    snprintf(trophy_language,sizeof(trophy_language),"%s",language ? language : "");
+    pthread_mutex_unlock(&lock);
+}
 static FILE *trophy_open_text(char *path,size_t size) {
     snprintf(path,size,"%s/trophy_names.txt",trophy_dir());
     return fopen(path,"rb");
@@ -925,17 +943,23 @@ static ABI int32_t trophy_register(int32_t ctx,int32_t handle,uint64_t options) 
     pthread_mutex_lock(&lock); trophy_load_once(); pthread_mutex_unlock(&lock);
     return 0;
 }
-/* The notice of an unlocked trophy: its name, description and icon (lock not held). */
+/* The card of an unlocked trophy: its icon from the TRP, and its name: a trophy_names.txt line, else
+ * the feat that earned it as the game names it (the names in the TRP are encrypted with a console
+ * key). The platinum, which only the system grants, is named "Platinum" without a line. A trophy
+ * with neither name nor icon gets no card, never its id. Lock not held. */
 static void trophy_notify(int32_t id) {
-    char notice[64], detail[sizeof(trophy_details[0])];
+    char notice[sizeof(trophy_feats[0])], language[sizeof(trophy_language)];
     const unsigned char *png=0; uint64_t png_size=0;
     pthread_mutex_lock(&lock);
-    if (trophy_names[id][0]) snprintf(notice,sizeof(notice),"%s",trophy_names[id]);
-    else snprintf(notice,sizeof(notice),"Trophy ID %d",id);
-    snprintf(detail,sizeof(detail),"%s",trophy_details[id]);
     int has_icon=trophy_icon(id,&png,&png_size);
+    if (trophy_names[id][0]) snprintf(notice,sizeof(notice),"%s",trophy_names[id]);
+    else if (trophy_feats[id][0]) snprintf(notice,sizeof(notice),"%s",trophy_feats[id]);
+    else if (id==0) snprintf(notice,sizeof(notice),"Platinum");
+    else notice[0]=0;
+    snprintf(language,sizeof(language),"%s",trophy_language);
     pthread_mutex_unlock(&lock);
-    theatrhythm_gpu_toast_trophy(id,notice,detail,has_icon ? png : 0,has_icon ? png_size : 0);
+    if (!notice[0] && !has_icon) return;
+    theatrhythm_gpu_toast_trophy(id,notice,language,has_icon ? png : 0,has_icon ? png_size : 0);
 }
 /* On a PlayStation the system grants the platinum (id 0) with the last trophy: 1 when every other
  * trophy of the package is unlocked and this call just unlocked the platinum. Lock held. */

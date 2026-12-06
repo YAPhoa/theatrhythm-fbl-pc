@@ -78,12 +78,6 @@ void runtime_savedata_configure(const char *title) {
     if (title && *title) snprintf(title_id,sizeof(title_id),"%s",title);
 }
 
-static int make_dirs(const char *path) {
-    char buffer[700];
-    snprintf(buffer,sizeof(buffer),"%s",path);
-    for (char *p=buffer+1;*p;++p) if (*p=='/') { *p=0; mkdir(buffer,0755); *p='/'; }
-    return mkdir(buffer,0755) && errno!=EEXIST ? -1 : 0;
-}
 static void root(int32_t user, const char *title, char *out, size_t size) {
     snprintf(out,size,"%s/savedata/%d/%s",runtime_file_user_dir(),user,title && *title ? title : title_id);
 }
@@ -193,7 +187,7 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
         if (!slots[i].used && slot<0) slot=i;
     }
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
-    if (!exists && (make_dirs(host) || make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
+    if (!exists && (runtime_make_dirs(host) || runtime_make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     if (!exists) { Param empty={0}; write_param(meta,&empty); }
     slots[slot].used=1;
     slots[slot].blocks=blocks ? blocks : DEFAULT_BLOCKS;
@@ -229,8 +223,10 @@ static ABI int32_t save_umount(const MountPoint *point) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
-    if (slot>=0) { runtime_file_unmount(point->data); slots[slot].used=0; }
+    char host[700]="";
+    if (slot>=0) { snprintf(host,sizeof(host),"%s",slots[slot].host); runtime_file_unmount(point->data); slots[slot].used=0; }
     pthread_mutex_unlock(&lock);
+    if (host[0]) runtime_tffscores_save_written(host);
     return slot>=0 ? 0 : ERR_NOT_FOUND;
 }
 static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const void *buffer, uint64_t size) {
@@ -311,7 +307,11 @@ static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
         if (e->d_name[0]=='.' || n>=32 || (n>8 && !strcmp(e->d_name+n-8,".sce_sys")) ||
             (n>11 && !strcmp(e->d_name+n-11,".sce_backup"))) continue;
         if (cond->dir && cond->dir->data[0] && !like(e->d_name,cond->dir->data)) continue;
-        if (count==capacity) { capacity=capacity ? capacity*2 : 16; entries=realloc(entries,capacity*sizeof(*entries)); }
+        if (count==capacity) {
+            Entry *grown=realloc(entries,(capacity ? capacity*2 : 16)*sizeof(*entries));
+            if (!grown) break; /* out of memory: the saves found so far */
+            entries=grown; capacity=capacity ? capacity*2 : 16;
+        }
         snprintf(entries[count].name,32,"%s",e->d_name);
         char meta[680]; snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,e->d_name);
         read_param(meta,&entries[count].param);
@@ -341,7 +341,7 @@ static int32_t memory_setup_slot(int32_t user, uint32_t slot, uint64_t size, con
     root(user,NULL,base,sizeof(base));
     if (slot) snprintf(dir,sizeof(dir),"%s.memory%u",base,slot);
     else snprintf(dir,sizeof(dir),"%s.memory",base);
-    if (make_dirs(dir)) return ERR_INTERNAL;
+    if (runtime_make_dirs(dir)) return ERR_INTERNAL;
     pthread_mutex_lock(&lock);
     snprintf(memories[slot].dir,sizeof(memories[slot].dir),"%s",dir);
     snprintf(memories[slot].path,sizeof(memories[slot].path),"%s/memory.dat",dir);
@@ -452,7 +452,8 @@ static ABI int32_t memory_set2(const MemorySet2 *set) {
 
 /* ---- Backups (shadPS4 save_backup.cpp), done at once on the calling thread ----
  * A backup copies the save's files to <dir>.sce_backup/data and its param.bin/icon0.png to
- * <dir>.sce_backup/sce_sys; each completed one queues an event for sceSaveDataGetEventResult
+ * <dir>.sce_backup/sce_sys, by way of .<dir>.sce_backup.new (the old backup stays until the copy is
+ * complete; .<dir>.sce_backup.old holds it during the swap); each completed one queues an event for sceSaveDataGetEventResult
  * (1 umount backup, 2 backup, 3 memory sync) and sets the progress to 1. A mounted save is BUSY. */
 typedef struct { uint32_t type; int32_t error, user; uint8_t pad[4]; TitleId title; DirName dir; uint8_t reserved[40]; } Event;
 _Static_assert(sizeof(Event)==104,"OrbisSaveDataEvent layout");
@@ -487,7 +488,7 @@ static int copy_tree(const char *from, const char *to, int depth) {
     struct stat st;
     if (stat(from,&st)) return -1;
     if (!S_ISDIR(st.st_mode)) return copy_file(from,to);
-    if (depth>16 || make_dirs(to)) return -1;
+    if (depth>16 || runtime_make_dirs(to)) return -1;
     DIR *d=opendir(from);
     int r=d ? 0 : -1;
     for (struct dirent *e; d && (e=readdir(d));) {
@@ -517,15 +518,39 @@ static int is_mounted(const char *host) {
     return found;
 }
 static int backups_running; /* make_backup copying (sceSaveDataUmountWithBackup frees the slot first) */
+/* <base>/.<dir>.sce_backup<suffix>: a backup's side folders. The leading dot keeps them out of
+ * save_search. */
+static void backup_side(const char *backup, const char *suffix, char out[720]) {
+    const char *name=strrchr(backup,'/');
+    size_t base=name ? (size_t)(name-backup)+1 : 0;
+    snprintf(out,720,"%.*s.%s%s",(int)base,backup,backup+base,suffix);
+}
+/* A backup a crash left set aside (make_backup stops between its two renames) is put back. */
+static void backup_recover(const char *backup) {
+    char old[720]; struct stat st;
+    backup_side(backup,".old",old);
+    if (stat(backup,&st) && !stat(old,&st)) rename(old,backup);
+}
+/* The save's files and metadata copied into a new folder, which then takes the old backup's
+ * place: a failed copy or a crash keeps the last complete backup. */
 static int32_t make_backup(const char *host, const char *meta, const char *backup) {
-    char data[720], sys[720];
-    snprintf(data,sizeof(data),"%s/data",backup);
-    snprintf(sys,sizeof(sys),"%s/sce_sys",backup);
+    char fresh[720], old[720], data[740], sys[740];
+    backup_side(backup,".new",fresh);
+    backup_side(backup,".old",old);
+    snprintf(data,sizeof(data),"%s/data",fresh);
+    snprintf(sys,sizeof(sys),"%s/sce_sys",fresh);
     __atomic_add_fetch(&backups_running,1,__ATOMIC_ACQ_REL);
-    remove_tree(backup);
+    backup_recover(backup);
+    remove_tree(fresh); remove_tree(old);
     int32_t r=0;
-    if (copy_tree(host,data,0) || copy_tree(meta,sys,0)) { remove_tree(backup); r=ERR_INTERNAL; }
-    else ++backups_done;
+    struct stat st;
+    if (copy_tree(host,data,0) || copy_tree(meta,sys,0)) { remove_tree(fresh); r=ERR_INTERNAL; }
+    else {
+        int had=!stat(backup,&st);
+        if (had && rename(backup,old)) remove_tree(backup); /* held open: fall back to replacing it */
+        if (rename(fresh,backup)) { if (had) rename(old,backup); remove_tree(fresh); r=ERR_INTERNAL; }
+        else { remove_tree(old); ++backups_done; }
+    }
     __atomic_sub_fetch(&backups_running,1,__ATOMIC_ACQ_REL);
     return r;
 }
@@ -565,6 +590,7 @@ static ABI int32_t save_check_backup(const CheckBackup *c) {
     char host[640], meta[680], backup[680], path[720];
     if (!c || save_paths(c->user,c->title ? c->title->data : NULL,c->dir,host,meta,backup)) return ERR_PARAMETER;
     if (is_mounted(host)) return ERR_BUSY;
+    backup_recover(backup);
     struct stat st;
     if (stat(backup,&st)) return ERR_NOT_FOUND;
     snprintf(path,sizeof(path),"%s/sce_sys",backup);
@@ -579,6 +605,7 @@ static ABI int32_t save_restore_backup(const RestoreBackup *r) {
     char host[640], meta[680], backup[680], data[720], sys[720];
     if (!r || save_paths(r->user,r->title ? r->title->data : NULL,r->dir,host,meta,backup)) return ERR_PARAMETER;
     if (is_mounted(host)) return ERR_BUSY;
+    backup_recover(backup);
     struct stat st;
     if (stat(backup,&st)) return ERR_NOT_FOUND;
     snprintf(data,sizeof(data),"%s/data",backup);
@@ -607,6 +634,7 @@ static ABI int32_t save_umount_backup(const MountPoint *point) {
     char backup[720];
     snprintf(backup,sizeof(backup),"%s.sce_backup",host);
     int32_t r=make_backup(host,meta,backup);
+    runtime_tffscores_save_written(host);
     const char *dir=strrchr(host,'/');
     if (!r) push_event(1,user,NULL,dir ? dir+1 : host);
     return r;

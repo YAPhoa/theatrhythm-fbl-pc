@@ -336,7 +336,7 @@ bool WindowSDL::PollEvents() {
             (event.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH ||
              event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST)) {
             std::scoped_lock lock{text_mutex};
-            const bool swapped = TheatrhythmSettings::Get().menu_confirm_swap.load(std::memory_order_relaxed) != 0;
+            const bool swapped = runtime_confirm_layout_swapped() != 0;
             const u8 confirm_btn = swapped ? SDL_GAMEPAD_BUTTON_EAST : SDL_GAMEPAD_BUTTON_SOUTH;
             text_state = event.gbutton.button == confirm_btn ? 1 : 2;
             text_active = false;
