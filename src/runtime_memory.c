@@ -22,6 +22,7 @@
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 /* sceKernelGetDirectMemorySize on retail PS4: 5056 MiB. THEATRHYTHM_DMEM_MB raises it. pool() falls
@@ -1334,8 +1335,30 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
     return result;
 }
 
+#ifndef _WIN32
+/* One byte of each page of [start, end) read through the kernel (process_vm_readv: EFAULT, not
+ * SIGSEGV, for a page unmapped or not readable). Where a sandbox refuses the call, mincore: mapped
+ * pages (it cannot tell PROT_NONE ones). */
+static int host_pages_readable(uintptr_t start, uintptr_t end) {
+    static int use_mincore;
+    const uintptr_t page=(uintptr_t)sysconf(_SC_PAGESIZE);
+    for (uintptr_t at=start;at<end;at=(at|(page-1))+1) {
+        if (!use_mincore) {
+            char byte;
+            struct iovec local={&byte,1}, remote={(void *)at,1};
+            if (process_vm_readv(getpid(),&local,1,&remote,1,0)==1) continue;
+            if (errno==EFAULT) return 0;
+            use_mincore=1;
+        }
+        unsigned char resident;
+        if (mincore((void *)(at&~(page-1)),1,&resident)) return 0;
+    }
+    return 1;
+}
+#endif
+
 /* Can host code read [address, address+size) without faulting: a mapped guest range, or committed
- * readable host memory (Windows; elsewhere host memory is taken as readable). After limen123's. */
+ * readable host memory (VirtualQuery on Windows, host_pages_readable elsewhere). After limen123's. */
 int runtime_host_is_readable(const void *address, size_t size) {
     const uintptr_t start=(uintptr_t)address, end=start+size;
     if (!address || !size || start<0x10000 || end<start || end>UINT64_C(0x00007fffffffffff)) return 0;
@@ -1349,8 +1372,13 @@ int runtime_host_is_readable(const void *address, size_t size) {
         if (next<=at) return 0;
         at=next;
     }
-#endif
     return 1;
+#else
+    const int saved=errno; /* a hook's check leaves the guest's errno as it was */
+    const int readable=host_pages_readable(start,end);
+    errno=saved;
+    return readable;
+#endif
 }
 void runtime_memory_report(void) {
     printf("Runtime: direct memory allocations=%zu, maps=%zu, live=%" PRIu64 ", budget=%" PRIu64 "\n",

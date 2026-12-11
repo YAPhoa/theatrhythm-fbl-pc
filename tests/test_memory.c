@@ -165,6 +165,27 @@ static void hook_queue_grows(void) {
     CHECK(pending_count == 0);
 }
 
+/* Host memory outside the guest range is readable only where its pages are: a hook handed a song
+ * number where a MusicID goes (issue 40) is told no, not left to fault. errno stays as it was. */
+static void host_readable_checks_host_pages(void) {
+#ifndef _WIN32
+    const size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *p=mmap(NULL,3*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(p!=MAP_FAILED);
+    if (p==MAP_FAILED) return;
+    CHECK(mprotect(p+page,page,PROT_NONE)==0);
+    CHECK(munmap(p+2*page,page)==0);
+    errno=EINTR;
+    CHECK(runtime_host_is_readable(p+8,0x18));
+    CHECK(runtime_host_is_readable(p,page));
+    CHECK(!runtime_host_is_readable(p+page+0x10,4));
+    CHECK(!runtime_host_is_readable(p+page-4,8));
+    CHECK(!runtime_host_is_readable(p+2*page+0x10,4));
+    CHECK(errno==EINTR);
+    munmap(p,2*page);
+#endif
+}
+
 /* Backing-view writes (fence labels) land whole at any alignment, below and above 64 bytes. */
 static void write_backing_stores_each_byte(void) {
     void *p = NULL;
@@ -188,7 +209,8 @@ int main(void) {
     batch_retires_only_maps_that_run();
     hook_queue_grows();
     write_backing_stores_each_byte();
+    host_readable_checks_host_pages();
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
-    printf("PASS: flexible split keeps each half's pages, fixed maps retire the GPU's view before replacing, batches retire only maps that run, hook queue grows, backing writes (%zu GPU notifications)\n", event_count);
+    printf("PASS: flexible split keeps each half's pages, fixed maps retire the GPU's view before replacing, batches retire only maps that run, hook queue grows, backing writes, host reads checked (%zu GPU notifications)\n", event_count);
     return 0;
 }
