@@ -1189,7 +1189,7 @@ int main(int argc, char **argv) {
      * holds the list scroll's), then the custom songs' CUSTOM_CHARTS_PAGES (runtime_custom_charts.c,
      * installed last: some of its hooks chain onto the others). On Windows the red-zone trampolines
      * follow (redzone_protect). */
-    const size_t hook_area = (10 + CUSTOM_CHARTS_PAGES) * page_size;
+    const size_t hook_area = (11 + CUSTOM_CHARTS_PAGES) * page_size;
 #ifdef _WIN32
     size_t redzone_area = REDZONE_TRAMPOLINES;
 #else
@@ -1345,7 +1345,12 @@ int main(int argc, char **argv) {
             if (!strcmp(modules[m].name, "Il2CppUserAssemblies.prx") &&
                 !runtime_results_page_install(image, modules[m].base, results_stub, page_size))
                 protect(results_stub, page_size, 5);
-        unsigned char *custom_stub = results_stub + page_size;
+        unsigned char *camera_stub = results_stub + page_size;
+        for (uint64_t m = 0; m < module_count; ++m)
+            if (theatrhythm_render_4k() && !strcmp(modules[m].name, "Il2CppUserAssemblies.prx") &&
+                !runtime_camera_textures_install(image, modules[m].base, camera_stub, page_size))
+                protect(camera_stub, page_size, 5);
+        unsigned char *custom_stub = camera_stub + page_size;
         for (uint64_t m = 0; m < module_count; ++m)
             if (!strcmp(modules[m].name, "Il2CppUserAssemblies.prx") &&
                 !runtime_custom_charts_install(image, modules[m].base, custom_stub, CUSTOM_CHARTS_PAGES * page_size))
