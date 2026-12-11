@@ -165,8 +165,8 @@ static void hook_queue_grows(void) {
     CHECK(pending_count == 0);
 }
 
-/* Host memory outside the guest range is readable only where its pages are: a hook handed a song
- * number where a MusicID goes (issue 40) is told no, not left to fault. errno stays as it was. */
+/* Host memory outside the guest range is readable only where its pages are readable: unmapped and
+ * PROT_NONE pages, and a range running into one, are not (issue 40). Host errno stays as it was. */
 static void host_readable_checks_host_pages(void) {
 #ifndef _WIN32
     const size_t page=(size_t)sysconf(_SC_PAGESIZE);
