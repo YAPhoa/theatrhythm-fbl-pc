@@ -22,6 +22,7 @@
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 /* sceKernelGetDirectMemorySize on retail PS4: 5056 MiB. THEATRHYTHM_DMEM_MB raises it. pool() falls
@@ -1334,8 +1335,20 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
     return result;
 }
 
+#ifndef _WIN32
+/* Each page of [start, end) probed through the kernel: rt_sigprocmask copies the 8-byte set from
+ * user memory before it looks at `how`, so an unreadable page answers EFAULT (not SIGSEGV) and a
+ * readable one EINVAL; the mask never changes. Not a call seccomp profiles refuse. */
+static int host_pages_readable(uintptr_t start, uintptr_t end) {
+    const uintptr_t page=(uintptr_t)sysconf(_SC_PAGESIZE);
+    for (uintptr_t at=start;at<end;at=(at|(page-1))+1)
+        if (syscall(SYS_rt_sigprocmask,~0,(void *)(at&~(uintptr_t)7),NULL,8)<0 && errno==EFAULT) return 0;
+    return 1;
+}
+#endif
+
 /* Can host code read [address, address+size) without faulting: a mapped guest range, or committed
- * readable host memory (Windows; elsewhere host memory is taken as readable). After limen123's. */
+ * readable host memory (VirtualQuery on Windows, host_pages_readable elsewhere). After limen123's. */
 int runtime_host_is_readable(const void *address, size_t size) {
     const uintptr_t start=(uintptr_t)address, end=start+size;
     if (!address || !size || start<0x10000 || end<start || end>UINT64_C(0x00007fffffffffff)) return 0;
@@ -1349,8 +1362,13 @@ int runtime_host_is_readable(const void *address, size_t size) {
         if (next<=at) return 0;
         at=next;
     }
-#endif
     return 1;
+#else
+    const int saved=errno; /* the probe's EINVAL is not the caller's: host errno stays as it was */
+    const int readable=host_pages_readable(start,end);
+    errno=saved;
+    return readable;
+#endif
 }
 void runtime_memory_report(void) {
     printf("Runtime: direct memory allocations=%zu, maps=%zu, live=%" PRIu64 ", budget=%" PRIu64 "\n",

@@ -522,12 +522,14 @@ static CustomSong *find_song_by_id(uint32_t id) {
 }
 
 /* The song of a Game.MusicID (its number at +0x10). Some hooks get no MusicID where one is read
- * (a field not set yet): anything that is not readable memory is no song. */
+ * (a field not set yet): anything but mapped guest memory, where the game's objects live, is no
+ * song. Host memory is not asked about: a song number taken for a MusicID could land in the host's
+ * heap and read as anything (issue 40). */
 static __attribute__((noinline)) CustomSong *find_song_by_obj(const void *obj) {
     if (!obj || (uintptr_t)obj < 0x10000ULL) return NULL;
-    if (!cc_mem_readable(obj, 0x14)) {
+    if (((uintptr_t)obj & 3ULL) || !runtime_memory_is_mapped((uintptr_t)obj, 0x14)) {
         static int said;
-        if (!said++) printf("CustomCharts: a MusicID at %p is not readable (from host %p), taken as no song\n", obj, __builtin_return_address(0));
+        if (!said++) printf("CustomCharts: a MusicID at %p is not in guest memory (from host %p), taken as no song\n", obj, __builtin_return_address(0));
         return NULL;
     }
     uint32_t id = load32((const char *)obj + 0x10);
@@ -4234,7 +4236,6 @@ static ABI int hook_sort_refresh_badges(ChartRegs *r) {
 
 static void *original_count_data_list_init = NULL;
 static void *original_set_sort_category_count = NULL;
-static void *original_edit_count = NULL;
 
 static void *find_sample_count_data(void *diff_dict) {
     if (!diff_dict) return NULL;
@@ -4351,31 +4352,6 @@ static ABI int wrap_set_sort_category_count(ChartRegs *r) {
             if (!song_has_chart(song, 4) && !song_has_chart(song, 5)) continue;
             if (!dict_contains_key(music_data_list, song->managed_id)) continue;
             adjust_custom_song_difficulty_counts(diff_dict, song, song->managed_record, 1);
-        }
-    }
-    r->rax = 0;
-    return 1;
-}
-
-/* ListCount::EditCount */
-static ABI int wrap_edit_count(ChartRegs *r) {
-    void *self = (void *)r->rdi;
-    void *music_data = (void *)r->rsi;
-    void *music_rec = (void *)r->rdx;
-    int32_t play_style = (int32_t)r->rcx;
-    bool is_add = (r->r8 & 1) != 0;
-    void *method = (void *)r->r9;
-    if (!original_edit_count) return 0;
-
-    typedef void (ABI *EditCountFn)(void *self, void *data, void *rec, int32_t style, bool add, void *method);
-    ((EditCountFn)original_edit_count)(self, music_data, music_rec, play_style, is_add, method);
-
-    CustomSong *song = music_data ? find_song_by_obj((void *)load64((char *)music_data + 0x10)) : NULL;
-    if (song && self && (song_has_chart(song, 4) || song_has_chart(song, 5))) {
-        void *cd_list = (void *)load64((char *)self + 0x20);
-        void *diff_dict = cd_list ? (void *)load64((char *)cd_list + 0x30) : NULL;
-        if (diff_dict) {
-            adjust_custom_song_difficulty_counts(diff_dict, song, music_rec ? music_rec : song->managed_record, is_add ? 1 : -1);
         }
     }
     r->rax = 0;
@@ -6486,7 +6462,6 @@ static const ChartHook custom_hooks[] = {
     {0x27297f0, 6,  {0x55,0x48,0x89,0xe5,0x41,0x56}, hook_change_to_view_difficulty, 0, 104, NULL},
     {0x2729ca0, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_count_data_list_init, 0, 104, &original_count_data_list_init},
     {0x272b800, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_set_sort_category_count, 0, 104, &original_set_sort_category_count},
-    {0x272cbb0, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_edit_count, 0, 104, &original_edit_count},
     {0x1693df0, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, hook_create_selectable_sort_data, 0, 104, NULL},
     {0x1025de0, 6,  {0x55,0x48,0x89,0xe5,0x41,0x57}, hook_selecting_ms_ctor, 0, 104, NULL},
     {0x10261e0, 16, {0x89,0x77,0x2c,0xc3,0x66,0x66,0x66,0x2e,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00}, hook_selecting_ms_set_diff, 0, 104, NULL},
@@ -6600,7 +6575,6 @@ static const ChartHook custom_hooks[] = {
     {0x2820480, 6,  {0x55,0x48,0x89,0xe5,0x41,0x56}, hook_change_to_view_difficulty, 0, 100, NULL},
     {0x2820930, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_count_data_list_init, 0, 100, &original_count_data_list_init},
     {0x2822490, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_set_sort_category_count, 0, 100, &original_set_sort_category_count},
-    {0x2823840, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_edit_count, 0, 100, &original_edit_count},
     {0x160b320, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, hook_create_selectable_sort_data, 0, 100, NULL},
     {0x0fe2a80, 6,  {0x55,0x48,0x89,0xe5,0x41,0x57}, hook_selecting_ms_ctor, 0, 100, NULL},
     {0x0fe2e80, 16, {0x89,0x77,0x2c,0xc3,0x66,0x66,0x66,0x2e,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00}, hook_selecting_ms_set_diff, 0, 100, NULL},
