@@ -413,6 +413,16 @@ waits for the scroll to end (`SeriesQuestTopSeriesListPartsMain.select`,
 sends that step through a stub that sets the target when a non-zero step no longer moves the
 position; every step that moves it is unchanged. Its stub shares the field walk's page.
 
+The results screen's party is drawn by its own camera (ModelCamera in MusicResultParty) into
+`Common_RenderTexture`, a 1920x1080 RenderTexture asset, and shown through four 480x1080 RawImages
+that each take a quarter of it (the main menu's and Series Quest's floor reflections render into the
+same asset). With `render_resolution=4k` the rest of the frame is 3840x2160, so those characters
+were the one part of the screen still at 1080p. Each such camera carries `FixCameraAspect`, whose
+`OnEnable` is empty and runs as the scene comes up, before the camera draws:
+`src/runtime_camera_textures.c` hooks it, and when the camera's `targetTexture` is 1920x1080 it
+releases it and sets 3840x2160, at which Unity creates it again on the next draw. RawImage UV rects
+are fractions of the texture, so the layout does not change. At 1080p it is not installed.
+
 After the loading screen, the start-up logos (Final Fantasy 35th anniversary, Square Enix,
 indieszero) are a timeline in the StartUpLogo scene. Its markers reach
 `StartUpLogoMain.OnTimelineEvent`: types 0 and 1 open and close a logo's skip window, in which

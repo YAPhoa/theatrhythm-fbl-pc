@@ -129,6 +129,9 @@ int runtime_field_walk_install(unsigned char *image, uint64_t module_base, unsig
 /* Scrolling lists that end on their item at any frame rate (runtime_list_scroll.c): UIList's
  * easing sets the target when a step no longer moves the position. */
 int runtime_list_scroll_install(unsigned char *image, uint64_t module_base, unsigned char *stubs, size_t size);
+/* The results' characters at 4K (runtime_camera_textures.c): a camera's 1920x1080 target texture
+ * becomes 3840x2160 when its FixCameraAspect is enabled. Installed with render_resolution=4k. */
+int runtime_camera_textures_install(unsigned char *image, uint64_t module_base, unsigned char *stubs, size_t size);
 /* The "DLC songs added" window without an empty bonus row (runtime_dlc_bonus.c): BonusItemDisplay
  * hides itself for a count of 0. */
 int runtime_dlc_bonus_install(unsigned char *image, uint64_t module_base, unsigned char *stubs, size_t size);
