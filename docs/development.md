@@ -126,6 +126,14 @@ Files that are the only copy are never rewritten in place: `trophies.dat` is wri
 `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows, `rename` on Linux), and a save
 backup is copied into `.<dir>.sce_backup.new` before it takes the old backup's place, so a failed copy
 or a crash keeps the last complete one (`make_backup`; `tests/test_services.c`, `tests/test_savedata.c`).
+A backup that fails anyway is logged with its cause (`Runtime: save data backup of ... failed (...)`)
+and still reported done: `sceSaveDataUmountWithBackup` returns 0 and queues its event, as the PS4 backs
+up after returning and shadPS4 queues the event either way. The save itself is already written, and
+without the event the game waits with its next save mounted and never saves again (#43). The folder
+swap's renames are tried again for up to a second, since a virus scanner reading the files just copied
+can keep their folder from moving for a moment. A save copied in without its `<dir>.sce_sys` folder
+(shadPS4 keeps `sce_sys` inside the save) gets one when mounted to write: without it the icon, the
+param and every backup failed, so such a save stopped saving after the first save of each session.
 A save's `icon0.png` larger than 4096x4096 in its IHDR is refused before FFmpeg decodes it
 (`gpu/shim/theatrhythm_png.cpp`; `tests/test_png_decode.cpp`, `ninja -C out/gpu png-decode-test`).
 
