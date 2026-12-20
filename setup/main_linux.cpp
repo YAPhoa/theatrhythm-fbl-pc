@@ -585,10 +585,40 @@ void frame() {
     ImGui::End();
 }
 
-// Light, square controls, as the Windows setup's.
+// The colors of the Windows setup's controls, or their dark counterparts when the desktop asks for
+// dark (SDL reads the portal's color-scheme: GNOME, KDE Plasma and the like).
+void set_colors(bool dark) {
+    ImGuiStyle& style = ImGui::GetStyle();
+    if (dark)
+        ImGui::StyleColorsDark(&style);
+    else
+        ImGui::StyleColorsLight(&style);
+    ImVec4* c = style.Colors;
+    auto grey = [](float v) { return ImVec4(v, v, v, 1); };
+    const ImVec4 accent = dark ? ImVec4(0.30f, 0.62f, 1.0f, 1) : ImVec4(0.0f, 0.47f, 0.84f, 1);
+    const ImVec4 face = grey(dark ? 0.15f : 0.94f), field = grey(dark ? 0.10f : 1.0f);
+    c[ImGuiCol_Text] = c[ImGuiCol_CheckMark] = grey(dark ? 0.92f : 0.0f);
+    c[ImGuiCol_TextDisabled] = grey(dark ? 0.55f : 0.43f);
+    c[ImGuiCol_WindowBg] = c[ImGuiCol_PopupBg] = face;
+    c[ImGuiCol_ChildBg] = field;
+    c[ImGuiCol_Border] = grey(dark ? 0.33f : 0.67f);
+    c[ImGuiCol_FrameBg] = c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_FrameBgActive] = field;
+    c[ImGuiCol_Button] = grey(dark ? 0.24f : 0.88f);
+    c[ImGuiCol_ButtonHovered] = dark ? ImVec4(0.24f, 0.30f, 0.38f, 1) : ImVec4(0.90f, 0.95f, 0.98f, 1);
+    c[ImGuiCol_ButtonActive] = dark ? ImVec4(0.20f, 0.32f, 0.46f, 1) : ImVec4(0.80f, 0.89f, 0.97f, 1);
+    c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgActive] = c[ImGuiCol_TitleBgCollapsed] = field;
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, dark ? 0.45f : 0.25f);
+    c[ImGuiCol_NavCursor] = accent;
+    c[ImGuiCol_TextSelectedBg] = ImVec4(accent.x, accent.y, accent.z, 0.30f);
+    c[ImGuiCol_ScrollbarBg] = face;
+    c[ImGuiCol_ScrollbarGrab] = grey(dark ? 0.35f : 0.76f);
+}
+
+bool dark_theme() { return SDL_GetSystemTheme() == SDL_SYSTEM_THEME_DARK; }
+
+// Square controls, as the Windows setup's, in the desktop's light or dark.
 void set_style() {
     ImGuiStyle& style = ImGui::GetStyle();
-    ImGui::StyleColorsLight(&style);
     style.WindowPadding = ImVec2(12, 12);
     style.FramePadding = ImVec2(6, 4);
     style.ItemSpacing = ImVec2(6, 4);
@@ -597,26 +627,9 @@ void set_style() {
     style.WindowBorderSize = 1;
     style.ChildBorderSize = style.PopupBorderSize = style.FrameBorderSize = 1;
     style.ScrollbarRounding = 0;
-    ImVec4* c = style.Colors;
-    const ImVec4 face(0.94f, 0.94f, 0.94f, 1), white(1, 1, 1, 1), accent(0.0f, 0.47f, 0.84f, 1);
-    c[ImGuiCol_Text] = ImVec4(0, 0, 0, 1);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.43f, 0.43f, 0.43f, 1);
-    c[ImGuiCol_WindowBg] = c[ImGuiCol_PopupBg] = face;
-    c[ImGuiCol_ChildBg] = white;
-    c[ImGuiCol_Border] = ImVec4(0.67f, 0.67f, 0.67f, 1);
-    c[ImGuiCol_FrameBg] = c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_FrameBgActive] = white;
-    c[ImGuiCol_Button] = ImVec4(0.88f, 0.88f, 0.88f, 1);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.90f, 0.95f, 0.98f, 1);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.80f, 0.89f, 0.97f, 1);
-    c[ImGuiCol_CheckMark] = ImVec4(0, 0, 0, 1);
-    c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgActive] = c[ImGuiCol_TitleBgCollapsed] = white;
-    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.25f);
-    c[ImGuiCol_NavCursor] = accent;
-    c[ImGuiCol_TextSelectedBg] = ImVec4(accent.x, accent.y, accent.z, 0.30f);
-    c[ImGuiCol_ScrollbarBg] = face;
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.76f, 0.76f, 0.76f, 1);
     style.ScaleAllSizes(ui.scale);
     style.FontScaleDpi = ui.scale;
+    set_colors(dark_theme());
 }
 
 void fill_from_last_install() {
@@ -694,6 +707,8 @@ int run_window() {
                 ImGui_ImplSDL3_ProcessEvent(&e);
                 if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
                     ui.quit = !ui.busy && !ui.pick;
+                if (e.type == SDL_EVENT_SYSTEM_THEME_CHANGED)
+                    set_colors(dark_theme()); // the desktop switched light/dark while open
             } while (SDL_PollEvent(&e));
         }
         take_pick();
