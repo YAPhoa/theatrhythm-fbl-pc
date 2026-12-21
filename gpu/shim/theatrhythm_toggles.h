@@ -59,6 +59,8 @@ enum : std::uint64_t {
     OrderedGuestWrites = 1ull << 49,
     /// sceGnmSubmitAndFlipCommandBuffers returns once the submission is decoded (gnmdriver.cpp).
     FlipDecodeWait = 1ull << 53,
+    /// ... and once its draws have read their vertices and indices (off: decoded is enough).
+    FlipRetireWait = 1ull << 54,
     UpdateImageFastPath = 1u << 30,
     // On by default (bit set: off): history of a thin feature this jitter phase missed is kept
     // when nothing moves. Static-camera flicker of railings/window bars p99.9 -45% (2026-10-03).

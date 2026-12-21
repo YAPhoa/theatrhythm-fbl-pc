@@ -187,11 +187,16 @@ void Liverpool::Process(std::stop_token stoken) {
         if (rasterizer) {
             rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd);
             rasterizer->WaitDeferredSignals();
+            // The flip's submitter (WaitRetired) may reuse the memory the draws copy from.
+            if (!TheatrhythmToggle::Disabled(TheatrhythmToggle::FlipRetireWait)) {
+                rasterizer->WaitHostCopies();
+            }
         }
         {
             std::scoped_lock lk{submit_mutex};
             if (num_submits == 0) {
                 work_retired = true;
+                submit_cv.notify_all();
             }
         }
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
