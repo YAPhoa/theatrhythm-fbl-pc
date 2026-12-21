@@ -58,6 +58,7 @@ if [[ ${1:-} == --test ]]; then
     run_test memory-read-backing tests/test_memory_read_backing.c "${compat[@]}" "${memory[@]}"
     run_test tffscores tests/test_tffscores.c "${compat[@]}"
     run_test results-page tests/test_results_page.c -lm
+    run_test results-page-hooks tests/test_results_page_hooks.c -lm
     run_test cloud-sync tests/test_cloud_sync.c
     # The setup's token file (setup/setup.cpp), built as the setup is.
     "$cxx" -std=c++23 -O2 -g -Wall -Wextra -Werror "${setup_flags[@]}" tests/test_setup_token.cpp setup/setup.cpp setup/login.cpp \
