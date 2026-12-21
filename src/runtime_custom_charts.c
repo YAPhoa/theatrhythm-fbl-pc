@@ -2773,7 +2773,9 @@ typedef struct { void *source_spr; int slot; void *result_spr; } CdaRecolorEntry
 static CdaRecolorEntry s_cda_recolored[64];
 static int s_cda_recolor_next;
 
-/* A Beginner/Chaos copy of a game sprite, or NULL when its pixels cannot be had. */
+/* A Beginner/Chaos copy of a game sprite, or NULL when its pixels cannot be had. The atlas keeps
+ * only a sprite's visible part (textureRect, at textureRectOffset in its rect): the copy puts it
+ * back in a clear picture of the whole rect, so it fills the Image as the original does. */
 static void *cda_recolor_sprite(void *source_spr, int slot) {
     if (!unity_native_alive(source_spr) || (slot != 4 && slot != 5)) return NULL;
     for (int i = 0; i < 64; ++i)
@@ -2785,10 +2787,13 @@ static void *cda_recolor_sprite(void *source_spr, int slot) {
     Il2CppMethodInfo *m_mode = find_method(object_class(source_spr), "get_packingMode", 0);
     Il2CppMethodInfo *m_tex = find_method(object_class(source_spr), "get_texture", 0);
     Il2CppMethodInfo *m_rect = find_method(object_class(source_spr), "get_textureRect", 0);
+    Il2CppMethodInfo *m_full = find_method(object_class(source_spr), "get_rect", 0);
+    Il2CppMethodInfo *m_offset = find_method(object_class(source_spr), "get_textureRectOffset", 0);
     typedef bool (ABI *BoolFn)(void *self, void *m);
     typedef int32_t (ABI *IntFn)(void *self, void *m);
     typedef void *(ABI *PtrFn)(void *self, void *m);
     typedef UGuiRect (ABI *RectFn)(void *self, void *m);
+    typedef UGuiVec2 (ABI *Vec2Fn)(void *self, void *m);
     /* textureRect throws for a tight-packed sprite (SpritePackingMode.Tight = 0) */
     const bool readable = m_packed && m_mode && m_tex && m_rect &&
                           !(((BoolFn)m_packed->pointer)(source_spr, m_packed) && ((IntFn)m_mode->pointer)(source_spr, m_mode) == 0);
@@ -2797,22 +2802,29 @@ static void *cda_recolor_sprite(void *source_spr, int slot) {
     if (px) {
         const UGuiRect r = ((RectFn)m_rect->pointer)(source_spr, m_rect);
         const int x0 = (int)lroundf(r.x), y0 = (int)lroundf(r.y), w = (int)lroundf(r.w), h = (int)lroundf(r.h);
+        /* the whole rect and where the visible part sits in it; just the visible part without them */
+        const UGuiRect full = m_full ? ((RectFn)m_full->pointer)(source_spr, m_full) : (UGuiRect){0};
+        const UGuiVec2 off = m_offset ? ((Vec2Fn)m_offset->pointer)(source_spr, m_offset) : (UGuiVec2){0};
+        int fw = (int)lroundf(full.w), fh = (int)lroundf(full.h);
+        int ox = (int)lroundf(off.x), oy = (int)lroundf(off.y);
+        if (ox < 0 || oy < 0 || ox + w > fw || oy + h > fh) fw = w, fh = h, ox = oy = 0;
         uint8_t *crop = w > 0 && h > 0 && x0 >= 0 && y0 >= 0 && x0 + w <= px->w && y0 + h <= px->h
-                        ? malloc((size_t)w * h * 4) : NULL;
+                        ? calloc((size_t)fw * fh, 4) : NULL;
         if (crop) {
             int visible = 0;
             for (int y = 0; y < h; ++y) {
-                memcpy(crop + (size_t)y * w * 4, px->rgba + ((size_t)(y0 + y) * px->w + x0) * 4, (size_t)w * 4);
-                for (int x = 0; x < w && !visible; ++x) visible = crop[((size_t)y * w + x) * 4 + 3] > 8;
+                uint8_t *row = crop + ((size_t)(oy + y) * fw + ox) * 4;
+                memcpy(row, px->rgba + ((size_t)(y0 + y) * px->w + x0) * 4, (size_t)w * 4);
+                for (int x = 0; x < w && !visible; ++x) visible = row[x * 4 + 3] > 8;
             }
             if (visible) {
-                cda_recolor_pixels(crop, w * h, slot);
+                cda_recolor_pixels(crop, fw * fh, slot);
                 UGuiVec2 pivot; float ppu; UGuiVec4 border;
-                cda_read_sprite_metrics(source_spr, w, h, &pivot, &ppu, &border);
+                cda_read_sprite_metrics(source_spr, fw, fh, &pivot, &ppu, &border);
                 char name[96], tag[160];
                 cda_object_name(source_spr, name, sizeof(name));
                 snprintf(tag, sizeof(tag), "FBL.CustomDifficulty/%s_%d", name, slot);
-                result = cda_create_sprite_rgba(crop, w, h, (UGuiRect){0.0f, 0.0f, (float)w, (float)h}, pivot, ppu, border, tag);
+                result = cda_create_sprite_rgba(crop, fw, fh, (UGuiRect){0.0f, 0.0f, (float)fw, (float)fh}, pivot, ppu, border, tag);
             }
             free(crop);
         }
@@ -3799,15 +3811,18 @@ static void cda_ensure_diff_list_buttons(void *self) {
         put64((char *)arr + 0x20 + (size_t)slot * sizeof(void *), (uint64_t)new_btn);
     }
 
-    float step = span / 5.0f;
+    /* The game's four-button row (a grid step of 178) shrunk to 2/3 and centred where it was: six
+     * buttons spaced as the game spaces four, within the 796-wide plate behind them. */
     float scale = 4.0f / 6.0f;
+    float step = scale * span / 3.0f;
+    float first = (p0.x + p3.x) * 0.5f - (float)(MAX_SLOTS - 1) * 0.5f * step;
     for (int i = 0; i < MAX_SLOTS; ++i) {
         int slot = s_difficulty_order[i];
         void *btn = (void *)load64((char *)arr + 0x20 + (size_t)slot * sizeof(void *));
         void *anim = btn ? (void *)load64((char *)btn + 0x10) : NULL;
         void *tr = uobj_alive(anim) ? comp_get_tr(anim, NULL) : NULL;
         if (uobj_alive(tr)) {
-            set_apos(tr, (UGuiVec2){p0.x + (float)i * step, y}, NULL);
+            set_apos(tr, (UGuiVec2){first + (float)i * step, y}, NULL);
             set_scale(tr, (UGuiVec3){scale, scale, 1.0f}, NULL);
             set_sib(tr, i, NULL);
         }
