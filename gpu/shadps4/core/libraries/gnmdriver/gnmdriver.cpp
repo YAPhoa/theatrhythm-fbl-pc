@@ -2315,11 +2315,15 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
         }
     }
     // theatrhythm: the guest reuses memory its draws read once the flip is submitted, and our
-    // command processor can run a frame behind: return once the submission is decoded. Bounded:
-    // a submission may wait on a label the guest writes after this call.
+    // command processor and draw recording thread can run a frame behind: return once the
+    // submission is decoded and its draws have read their vertices and indices (else the last
+    // ones, the UI, draw another frame's: effects flicker on the pause menu). Bounded: a
+    // submission may wait on a label the guest writes after this call.
     constexpr std::chrono::milliseconds kFlipDecodeWait{50};
+    const bool retire = !TheatrhythmToggle::Disabled(TheatrhythmToggle::FlipRetireWait);
     if (!TheatrhythmToggle::Disabled(TheatrhythmToggle::FlipDecodeWait) &&
-        !liverpool->WaitDecoded(kFlipDecodeWait)) {
+        !(retire ? liverpool->WaitRetired(kFlipDecodeWait)
+                 : liverpool->WaitDecoded(kFlipDecodeWait))) {
         static std::atomic<bool> logged{};
         if (!logged.exchange(true)) {
             LOG_WARNING(Lib_GnmDriver, "flip submission not decoded within {} ms",
