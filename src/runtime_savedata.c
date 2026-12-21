@@ -188,7 +188,14 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     }
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
     if (!exists && (runtime_make_dirs(host) || runtime_make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
-    if (!exists) { Param empty={0}; write_param(meta,&empty); }
+    /* A save copied in without its metadata folder (shadPS4 keeps sce_sys inside the save) gets one
+     * when mounted to write: its icon, its param and every backup go there (#43). */
+    int made=!exists;
+    if (exists && !(mode & MODE_RDONLY) && stat(meta,&st) && !runtime_make_dirs(meta)) {
+        printf("Runtime: save data '%s' had no %s.sce_sys folder; made one\n",dir->data,dir->data);
+        made=1;
+    }
+    if (made) { Param empty={0}; write_param(meta,&empty); }
     slots[slot].used=1;
     slots[slot].blocks=blocks ? blocks : DEFAULT_BLOCKS;
     slots[slot].user=user;
@@ -472,30 +479,38 @@ static void push_event(uint32_t type, int32_t user, const char *title, const cha
     progress=1.0f;
     pthread_mutex_unlock(&lock);
 }
-static int copy_file(const char *from, const char *to) {
+/* -1, with the step, the path and the host error in `why` (first failure only) for the log. */
+static int failed(char why[400], const char *step, const char *path) {
+    if (why && !why[0]) snprintf(why,400,"%s %s: %s",step,path,strerror(errno));
+    return -1;
+}
+static int copy_file(const char *from, const char *to, char why[400]) {
     FILE *in=fopen(from,"rb");
-    if (!in) return -1;
+    if (!in) return failed(why,"open",from);
     FILE *out=fopen(to,"wb");
-    if (!out) { fclose(in); return -1; }
-    char buffer[65536];
+    if (!out) { failed(why,"create",to); fclose(in); return -1; }
+    char *buffer=malloc(65536); /* not on the stack: this runs on the game's save thread */
     size_t n;
-    int r=0;
-    while ((n=fread(buffer,1,sizeof(buffer),in))) if (fwrite(buffer,1,n,out)!=n) { r=-1; break; }
-    fclose(in); fclose(out);
+    int r=buffer ? 0 : failed(why,"copy",from);
+    while (buffer && (n=fread(buffer,1,65536,in))) if (fwrite(buffer,1,n,out)!=n) { r=failed(why,"write",to); break; }
+    if (!r && ferror(in)) r=failed(why,"read",from);
+    if (fclose(out) && !r) r=failed(why,"write",to);
+    fclose(in); free(buffer);
     return r;
 }
-static int copy_tree(const char *from, const char *to, int depth) {
+static int copy_tree(const char *from, const char *to, int depth, char why[400]) {
     struct stat st;
-    if (stat(from,&st)) return -1;
-    if (!S_ISDIR(st.st_mode)) return copy_file(from,to);
-    if (depth>16 || runtime_make_dirs(to)) return -1;
+    if (stat(from,&st)) return failed(why,"stat",from);
+    if (!S_ISDIR(st.st_mode)) return copy_file(from,to,why);
+    if (depth>16 || runtime_make_dirs(to)) return failed(why,"mkdir",to);
     DIR *d=opendir(from);
-    int r=d ? 0 : -1;
+    int r=d ? 0 : failed(why,"opendir",from);
     for (struct dirent *e; d && (e=readdir(d));) {
         if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
         char a[1024], b[1024];
         if (snprintf(a,sizeof(a),"%s/%s",from,e->d_name)>=(int)sizeof(a) ||
-            snprintf(b,sizeof(b),"%s/%s",to,e->d_name)>=(int)sizeof(b) || copy_tree(a,b,depth+1)) r=-1;
+            snprintf(b,sizeof(b),"%s/%s",to,e->d_name)>=(int)sizeof(b)) r=failed(why,"path too long",a);
+        else if (copy_tree(a,b,depth+1,why)) r=-1;
     }
     if (d) closedir(d);
     return r;
@@ -531,10 +546,24 @@ static void backup_recover(const char *backup) {
     backup_side(backup,".old",old);
     if (stat(backup,&st) && !stat(old,&st)) rename(old,backup);
 }
+/* rename, tried again for up to about a second while the host refuses it: on Windows a virus
+ * scanner reading the files just copied keeps their folder from moving for a moment (#43). */
+static int rename_retry(const char *from, const char *to) {
+    for (int i=0;;++i) {
+        if (!rename(from,to)) return 0;
+        if (i==20 || (errno!=EACCES && errno!=EPERM && errno!=EBUSY)) return -1;
+#ifdef _WIN32
+        compat_sleep_ns(50000000);
+#else
+        struct timespec t={0,50000000}; nanosleep(&t,NULL);
+#endif
+    }
+}
 /* The save's files and metadata copied into a new folder, which then takes the old backup's
- * place: a failed copy or a crash keeps the last complete backup. */
+ * place: a failed copy or a crash keeps the last complete backup. A failure is logged with its
+ * cause; the save itself is already written, so callers report it done all the same (#43). */
 static int32_t make_backup(const char *host, const char *meta, const char *backup) {
-    char fresh[720], old[720], data[740], sys[740];
+    char fresh[720], old[720], data[740], sys[740], why[400]="";
     backup_side(backup,".new",fresh);
     backup_side(backup,".old",old);
     snprintf(data,sizeof(data),"%s/data",fresh);
@@ -544,14 +573,19 @@ static int32_t make_backup(const char *host, const char *meta, const char *backu
     remove_tree(fresh); remove_tree(old);
     int32_t r=0;
     struct stat st;
-    if (copy_tree(host,data,0) || copy_tree(meta,sys,0)) { remove_tree(fresh); r=ERR_INTERNAL; }
+    if (copy_tree(host,data,0,why) || copy_tree(meta,sys,0,why)) { remove_tree(fresh); r=ERR_INTERNAL; }
     else {
         int had=!stat(backup,&st);
-        if (had && rename(backup,old)) remove_tree(backup); /* held open: fall back to replacing it */
-        if (rename(fresh,backup)) { if (had) rename(old,backup); remove_tree(fresh); r=ERR_INTERNAL; }
+        if (had && rename_retry(backup,old)) remove_tree(backup); /* held open: fall back to replacing it */
+        if (rename_retry(fresh,backup)) {
+            failed(why,"rename",fresh);
+            if (had) rename(old,backup);
+            remove_tree(fresh); r=ERR_INTERNAL;
+        }
         else { remove_tree(old); ++backups_done; }
     }
     __atomic_sub_fetch(&backups_running,1,__ATOMIC_ACQ_REL);
+    if (r) printf("Runtime: save data backup of %s failed (%s); the save itself is written\n",host,why);
     return r;
 }
 /* 1 while the game has a save mounted, a backup copying or a SaveDataMemory write going on (the
@@ -580,9 +614,9 @@ static ABI int32_t save_backup(const BackupRequest *b) {
     if (is_mounted(host)) return ERR_BUSY;
     struct stat st;
     if (stat(host,&st)) return ERR_NOT_FOUND;
-    int32_t r=make_backup(host,meta,backup);
-    if (!r) push_event(2,b->user,title,b->dir->data);
-    return r;
+    make_backup(host,meta,backup); /* a failed copy is logged; the save itself is intact */
+    push_event(2,b->user,title,b->dir->data);
+    return 0;
 }
 /* sceSaveDataCheckBackupData(check): NOT_FOUND without a backup; its param and icon otherwise. */
 static ABI int32_t save_check_backup(const CheckBackup *c) {
@@ -611,7 +645,11 @@ static ABI int32_t save_restore_backup(const RestoreBackup *r) {
     snprintf(data,sizeof(data),"%s/data",backup);
     snprintf(sys,sizeof(sys),"%s/sce_sys",backup);
     remove_tree(host); remove_tree(meta);
-    if (copy_tree(data,host,0) || copy_tree(sys,meta,0)) return ERR_INTERNAL;
+    char why[400]="";
+    if (copy_tree(data,host,0,why) || copy_tree(sys,meta,0,why)) {
+        printf("Runtime: save data '%s' not restored from its backup (%s)\n",r->dir->data,why);
+        return ERR_INTERNAL;
+    }
     printf("Runtime: save data '%s' restored from its backup\n",r->dir->data);
     return 0;
 }
@@ -633,11 +671,14 @@ static ABI int32_t save_umount_backup(const MountPoint *point) {
     if (slot<0) return ERR_NOT_FOUND;
     char backup[720];
     snprintf(backup,sizeof(backup),"%s.sce_backup",host);
-    int32_t r=make_backup(host,meta,backup);
+    /* The save is written and unmounted: a backup that fails is logged and still reported done,
+     * as the PS4 backs up after returning and shadPS4 queues the event either way. Without the
+     * event the game waits for it with its next save mounted and never saves again (#43). */
+    make_backup(host,meta,backup);
     runtime_tffscores_save_written(host);
     const char *dir=strrchr(host,'/');
-    if (!r) push_event(1,user,NULL,dir ? dir+1 : host);
-    return r;
+    push_event(1,user,NULL,dir ? dir+1 : host);
+    return 0;
 }
 /* sceSaveDataSyncSaveDataMemory(sync): writes reach the file at once; only the event remains. */
 static ABI int32_t memory_sync(const MemorySync *sync) {
