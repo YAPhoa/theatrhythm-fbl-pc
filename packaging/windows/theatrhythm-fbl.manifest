@@ -3,7 +3,7 @@
      long paths, per-monitor DPI awareness for the SDL window, and common controls 6, with which SDL's
      message boxes (cloud sync's questions) are task dialogs whose buttons fit their labels. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="theatrhythm.theatrhythm-fbl" version="1.0.6.0"/>
+  <assemblyIdentity type="win32" name="theatrhythm.theatrhythm-fbl" version="1.0.6.1"/>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"

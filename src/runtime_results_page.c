@@ -22,7 +22,11 @@
  *   mark the rows copy.
  * - MultiBattleGameSceneMain::OnUpdate(this, ...): each frame of the results (MusicResultMain's
  *   OnUpdate is a jump to it): a board that came in since is shown.
- * - MusicResultMain::moveNextScene(this): the results are left; their objects go with them. */
+ * - MusicResultMain::moveNextScene(this): the results are left: page 3 is hidden, as the details may
+ *   be kept for the next results (they are on the second song of a session).
+ *
+ * The objects page 3 keeps are held by GC handles until the next results screen, so a check on one
+ * the game has destroyed meanwhile reads a dead object rather than freed memory. */
 #include "runtime.h"
 #include "gpu/theatrhythm_gpu.h"
 #include <stdio.h>
@@ -319,9 +323,28 @@ static int scroll;
 static unsigned shown_revision;
 static struct { void *button, *label; uint32_t handle; } swapped[8];
 static int swapped_count;
+static uint32_t held[40];     /* GC handles on owner and the objects above */
+static int held_count;
 
-/* The objects of a results screen being left: never touched again. */
+/* Page 3's two windows shown or hidden (a destroyed one is passed over). */
+static void show_page3(int on) {
+    set_active(graph_img,on);
+    set_active(board_img,on);
+}
+/* GC handles on page 3's objects, built just now. */
+static void hold(void *object) {
+    if (object && held_count<(int)(sizeof(held)/sizeof(*held))) held[held_count++]=api.gchandle_new(object,0);
+}
+static void hold_page3(void) {
+    void *const kept[]={owner,graph_img,graph_early,graph_late,graph_offset,graph_empty,board_img,board_empty,track_img,thumb_img};
+    for (size_t i=0;i<sizeof(kept)/sizeof(*kept);++i) hold(kept[i]);
+    for (int i=0;i<ROWS;++i) { hold(rows[i].rank); hold(rows[i].name); hold(rows[i].score); hold(rows[i].damage); hold(rows[i].mark); }
+}
+/* Page 3 of another details: hidden where it is still there, then let go. */
 static void forget(void) {
+    show_page3(0);
+    for (int i=0;i<held_count;++i) api.gchandle_free(held[i]);
+    held_count=0;
     owner=NULL;
     graph_img=graph_early=graph_late=graph_offset=graph_empty=NULL;
     board_img=board_empty=track_img=thumb_img=NULL;
@@ -360,11 +383,6 @@ static void show_game_details(void *detail, int on) {
     for (uint32_t i=0;i<length_of(cards) && i<4;++i) set_active(item(cards,i),on);
     set_active(ref_at(ref_at(detail,"_rhythpoDetailDisplay"),"_rhythpoBonusList"),on);
 }
-static void show_page3(int on) {
-    set_active(graph_img,on);
-    set_active(board_img,on);
-}
-
 /* The clear mark beside the title's best score, which the rows copy. */
 static void *mark_template(void) {
     void *best=ref_at(title_parts,"_bestPlayResultDisplay"), *m=ref_at(best,"_clearMarkBehaviour");
@@ -612,6 +630,7 @@ static void show_page3_in(void *detail) {
         owner=detail;
         build_graph(detail,image,text);
         build_board(detail,image,text);
+        hold_page3();
     }
     if (alive(graph_img)) { /* the texture changed in place: the image takes it again */
         CALL(void (ABI *)(void *, void *, void *),C_SET_SPRITE,graph_img,NULL);
@@ -649,7 +668,7 @@ static ABI int detail_action(HookRegs *r) {
     if (value==1) { /* DisplayDetail: page 2 */
         page=2;
         open_sounds(detail);
-        if (owner==detail) show_page3(0);
+        show_page3(0);
         show_game_details(detail,1);
         return 0;
     }
@@ -682,8 +701,8 @@ static ABI int detail_action(HookRegs *r) {
 static ABI int detail_init(HookRegs *r) {
     if (!ready()) return 0;
     restore_sounds();
-    if ((void *)r->rdi==owner) show_page3(0);
-    else forget();
+    show_page3(0);
+    if ((void *)r->rdi!=owner) forget();
     page=1;
     return 0;
 }
@@ -703,7 +722,7 @@ static ABI int leave(HookRegs *r) {
     (void)r;
     if (!ready()) return 0;
     restore_sounds();
-    forget();
+    show_page3(0);
     title_parts=NULL;
     page=1;
     return 0;

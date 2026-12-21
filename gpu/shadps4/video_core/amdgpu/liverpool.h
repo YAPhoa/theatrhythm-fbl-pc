@@ -113,12 +113,22 @@ public:
     }
 
     /// theatrhythm: waits until the command processor has decoded every submission (num_submits
-    /// 0: guest memory its draws read is captured), for at most `timeout`. False on timeout: a
-    /// submission can wait on a label the guest writes only later.
+    /// 0), for at most `timeout`. False on timeout: a submission can wait on a label the guest
+    /// writes only later. The draw recording thread may still have draws to read from guest
+    /// memory: see WaitRetired.
     template <typename Duration>
     bool WaitDecoded(Duration timeout) noexcept {
         std::unique_lock lk{submit_mutex};
         return submit_cv.wait_for(lk, timeout, [this] { return num_submits == 0; });
+    }
+
+    /// theatrhythm: as WaitDecoded, and the draws are recorded and their guest memory copied
+    /// (work_retired): the guest may reuse the vertices and indices they read.
+    template <typename Duration>
+    bool WaitRetired(Duration timeout) noexcept {
+        std::unique_lock lk{submit_mutex};
+        return submit_cv.wait_for(lk, timeout,
+                                  [this] { return num_submits == 0 && work_retired; });
     }
 
     /// theatrhythm: also the draw recording thread and the fences it deferred are done (see

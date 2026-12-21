@@ -522,12 +522,14 @@ static CustomSong *find_song_by_id(uint32_t id) {
 }
 
 /* The song of a Game.MusicID (its number at +0x10). Some hooks get no MusicID where one is read
- * (a field not set yet): anything that is not readable memory is no song. */
+ * (a field not set yet): anything but mapped guest memory, where the game's objects live, is no
+ * song. Host memory is not asked about: a song number taken for a MusicID could land in the host's
+ * heap and read as anything (issue 40). */
 static __attribute__((noinline)) CustomSong *find_song_by_obj(const void *obj) {
     if (!obj || (uintptr_t)obj < 0x10000ULL) return NULL;
-    if (!cc_mem_readable(obj, 0x14)) {
+    if (((uintptr_t)obj & 3ULL) || !runtime_memory_is_mapped((uintptr_t)obj, 0x14)) {
         static int said;
-        if (!said++) printf("CustomCharts: a MusicID at %p is not readable (from host %p), taken as no song\n", obj, __builtin_return_address(0));
+        if (!said++) printf("CustomCharts: a MusicID at %p is not in guest memory (from host %p), taken as no song\n", obj, __builtin_return_address(0));
         return NULL;
     }
     uint32_t id = load32((const char *)obj + 0x10);
@@ -2771,7 +2773,9 @@ typedef struct { void *source_spr; int slot; void *result_spr; } CdaRecolorEntry
 static CdaRecolorEntry s_cda_recolored[64];
 static int s_cda_recolor_next;
 
-/* A Beginner/Chaos copy of a game sprite, or NULL when its pixels cannot be had. */
+/* A Beginner/Chaos copy of a game sprite, or NULL when its pixels cannot be had. The atlas keeps
+ * only a sprite's visible part (textureRect, at textureRectOffset in its rect): the copy puts it
+ * back in a clear picture of the whole rect, so it fills the Image as the original does. */
 static void *cda_recolor_sprite(void *source_spr, int slot) {
     if (!unity_native_alive(source_spr) || (slot != 4 && slot != 5)) return NULL;
     for (int i = 0; i < 64; ++i)
@@ -2783,10 +2787,13 @@ static void *cda_recolor_sprite(void *source_spr, int slot) {
     Il2CppMethodInfo *m_mode = find_method(object_class(source_spr), "get_packingMode", 0);
     Il2CppMethodInfo *m_tex = find_method(object_class(source_spr), "get_texture", 0);
     Il2CppMethodInfo *m_rect = find_method(object_class(source_spr), "get_textureRect", 0);
+    Il2CppMethodInfo *m_full = find_method(object_class(source_spr), "get_rect", 0);
+    Il2CppMethodInfo *m_offset = find_method(object_class(source_spr), "get_textureRectOffset", 0);
     typedef bool (ABI *BoolFn)(void *self, void *m);
     typedef int32_t (ABI *IntFn)(void *self, void *m);
     typedef void *(ABI *PtrFn)(void *self, void *m);
     typedef UGuiRect (ABI *RectFn)(void *self, void *m);
+    typedef UGuiVec2 (ABI *Vec2Fn)(void *self, void *m);
     /* textureRect throws for a tight-packed sprite (SpritePackingMode.Tight = 0) */
     const bool readable = m_packed && m_mode && m_tex && m_rect &&
                           !(((BoolFn)m_packed->pointer)(source_spr, m_packed) && ((IntFn)m_mode->pointer)(source_spr, m_mode) == 0);
@@ -2795,22 +2802,29 @@ static void *cda_recolor_sprite(void *source_spr, int slot) {
     if (px) {
         const UGuiRect r = ((RectFn)m_rect->pointer)(source_spr, m_rect);
         const int x0 = (int)lroundf(r.x), y0 = (int)lroundf(r.y), w = (int)lroundf(r.w), h = (int)lroundf(r.h);
+        /* the whole rect and where the visible part sits in it; just the visible part without them */
+        const UGuiRect full = m_full ? ((RectFn)m_full->pointer)(source_spr, m_full) : (UGuiRect){0};
+        const UGuiVec2 off = m_offset ? ((Vec2Fn)m_offset->pointer)(source_spr, m_offset) : (UGuiVec2){0};
+        int fw = (int)lroundf(full.w), fh = (int)lroundf(full.h);
+        int ox = (int)lroundf(off.x), oy = (int)lroundf(off.y);
+        if (ox < 0 || oy < 0 || ox + w > fw || oy + h > fh) fw = w, fh = h, ox = oy = 0;
         uint8_t *crop = w > 0 && h > 0 && x0 >= 0 && y0 >= 0 && x0 + w <= px->w && y0 + h <= px->h
-                        ? malloc((size_t)w * h * 4) : NULL;
+                        ? calloc((size_t)fw * fh, 4) : NULL;
         if (crop) {
             int visible = 0;
             for (int y = 0; y < h; ++y) {
-                memcpy(crop + (size_t)y * w * 4, px->rgba + ((size_t)(y0 + y) * px->w + x0) * 4, (size_t)w * 4);
-                for (int x = 0; x < w && !visible; ++x) visible = crop[((size_t)y * w + x) * 4 + 3] > 8;
+                uint8_t *row = crop + ((size_t)(oy + y) * fw + ox) * 4;
+                memcpy(row, px->rgba + ((size_t)(y0 + y) * px->w + x0) * 4, (size_t)w * 4);
+                for (int x = 0; x < w && !visible; ++x) visible = row[x * 4 + 3] > 8;
             }
             if (visible) {
-                cda_recolor_pixels(crop, w * h, slot);
+                cda_recolor_pixels(crop, fw * fh, slot);
                 UGuiVec2 pivot; float ppu; UGuiVec4 border;
-                cda_read_sprite_metrics(source_spr, w, h, &pivot, &ppu, &border);
+                cda_read_sprite_metrics(source_spr, fw, fh, &pivot, &ppu, &border);
                 char name[96], tag[160];
                 cda_object_name(source_spr, name, sizeof(name));
                 snprintf(tag, sizeof(tag), "FBL.CustomDifficulty/%s_%d", name, slot);
-                result = cda_create_sprite_rgba(crop, w, h, (UGuiRect){0.0f, 0.0f, (float)w, (float)h}, pivot, ppu, border, tag);
+                result = cda_create_sprite_rgba(crop, fw, fh, (UGuiRect){0.0f, 0.0f, (float)fw, (float)fh}, pivot, ppu, border, tag);
             }
             free(crop);
         }
@@ -3797,15 +3811,18 @@ static void cda_ensure_diff_list_buttons(void *self) {
         put64((char *)arr + 0x20 + (size_t)slot * sizeof(void *), (uint64_t)new_btn);
     }
 
-    float step = span / 5.0f;
+    /* The game's four-button row (a grid step of 178) shrunk to 2/3 and centred where it was: six
+     * buttons spaced as the game spaces four, within the 796-wide plate behind them. */
     float scale = 4.0f / 6.0f;
+    float step = scale * span / 3.0f;
+    float first = (p0.x + p3.x) * 0.5f - (float)(MAX_SLOTS - 1) * 0.5f * step;
     for (int i = 0; i < MAX_SLOTS; ++i) {
         int slot = s_difficulty_order[i];
         void *btn = (void *)load64((char *)arr + 0x20 + (size_t)slot * sizeof(void *));
         void *anim = btn ? (void *)load64((char *)btn + 0x10) : NULL;
         void *tr = uobj_alive(anim) ? comp_get_tr(anim, NULL) : NULL;
         if (uobj_alive(tr)) {
-            set_apos(tr, (UGuiVec2){p0.x + (float)i * step, y}, NULL);
+            set_apos(tr, (UGuiVec2){first + (float)i * step, y}, NULL);
             set_scale(tr, (UGuiVec3){scale, scale, 1.0f}, NULL);
             set_sib(tr, i, NULL);
         }
@@ -4234,7 +4251,6 @@ static ABI int hook_sort_refresh_badges(ChartRegs *r) {
 
 static void *original_count_data_list_init = NULL;
 static void *original_set_sort_category_count = NULL;
-static void *original_edit_count = NULL;
 
 static void *find_sample_count_data(void *diff_dict) {
     if (!diff_dict) return NULL;
@@ -4351,31 +4367,6 @@ static ABI int wrap_set_sort_category_count(ChartRegs *r) {
             if (!song_has_chart(song, 4) && !song_has_chart(song, 5)) continue;
             if (!dict_contains_key(music_data_list, song->managed_id)) continue;
             adjust_custom_song_difficulty_counts(diff_dict, song, song->managed_record, 1);
-        }
-    }
-    r->rax = 0;
-    return 1;
-}
-
-/* ListCount::EditCount */
-static ABI int wrap_edit_count(ChartRegs *r) {
-    void *self = (void *)r->rdi;
-    void *music_data = (void *)r->rsi;
-    void *music_rec = (void *)r->rdx;
-    int32_t play_style = (int32_t)r->rcx;
-    bool is_add = (r->r8 & 1) != 0;
-    void *method = (void *)r->r9;
-    if (!original_edit_count) return 0;
-
-    typedef void (ABI *EditCountFn)(void *self, void *data, void *rec, int32_t style, bool add, void *method);
-    ((EditCountFn)original_edit_count)(self, music_data, music_rec, play_style, is_add, method);
-
-    CustomSong *song = music_data ? find_song_by_obj((void *)load64((char *)music_data + 0x10)) : NULL;
-    if (song && self && (song_has_chart(song, 4) || song_has_chart(song, 5))) {
-        void *cd_list = (void *)load64((char *)self + 0x20);
-        void *diff_dict = cd_list ? (void *)load64((char *)cd_list + 0x30) : NULL;
-        if (diff_dict) {
-            adjust_custom_song_difficulty_counts(diff_dict, song, music_rec ? music_rec : song->managed_record, is_add ? 1 : -1);
         }
     }
     r->rax = 0;
@@ -6486,7 +6477,6 @@ static const ChartHook custom_hooks[] = {
     {0x27297f0, 6,  {0x55,0x48,0x89,0xe5,0x41,0x56}, hook_change_to_view_difficulty, 0, 104, NULL},
     {0x2729ca0, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_count_data_list_init, 0, 104, &original_count_data_list_init},
     {0x272b800, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_set_sort_category_count, 0, 104, &original_set_sort_category_count},
-    {0x272cbb0, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_edit_count, 0, 104, &original_edit_count},
     {0x1693df0, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, hook_create_selectable_sort_data, 0, 104, NULL},
     {0x1025de0, 6,  {0x55,0x48,0x89,0xe5,0x41,0x57}, hook_selecting_ms_ctor, 0, 104, NULL},
     {0x10261e0, 16, {0x89,0x77,0x2c,0xc3,0x66,0x66,0x66,0x2e,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00}, hook_selecting_ms_set_diff, 0, 104, NULL},
@@ -6600,7 +6590,6 @@ static const ChartHook custom_hooks[] = {
     {0x2820480, 6,  {0x55,0x48,0x89,0xe5,0x41,0x56}, hook_change_to_view_difficulty, 0, 100, NULL},
     {0x2820930, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_count_data_list_init, 0, 100, &original_count_data_list_init},
     {0x2822490, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_set_sort_category_count, 0, 100, &original_set_sort_category_count},
-    {0x2823840, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, wrap_edit_count, 0, 100, &original_edit_count},
     {0x160b320, 8,  {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56}, hook_create_selectable_sort_data, 0, 100, NULL},
     {0x0fe2a80, 6,  {0x55,0x48,0x89,0xe5,0x41,0x57}, hook_selecting_ms_ctor, 0, 100, NULL},
     {0x0fe2e80, 16, {0x89,0x77,0x2c,0xc3,0x66,0x66,0x66,0x2e,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00}, hook_selecting_ms_set_diff, 0, 100, NULL},
